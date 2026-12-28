@@ -2,7 +2,7 @@
 
 A floating-point card for 80-pin RCBus systems, built around the Motorola MC68882. It's meant for a Z180 running CP/M under RomWBW.
 
-> **Don't order boards from these files yet.** The PCB layout has an error in it. I'm partway through swapping two resistor packs (RN1 and RN2) for a single one, and right now the board has shorts and missing connections. The Gerbers in `hardware/fabrication` came from an earlier layout and don't match the KiCad files. I'll take this note out when it's fixed.
+> **Don't order boards from these files yet.** The PCB layout has an error in it. I'm partway through swapping two resistor packs (RN1 and RN2) for a single one, and right now the board has missing connections. The Gerbers in `hardware/fabrication` came from an earlier layout and don't match the KiCad files. I'll take this note out when it's fixed.
 
 ![3D view of the MANTISSA card](images/card-3d.png)
 
