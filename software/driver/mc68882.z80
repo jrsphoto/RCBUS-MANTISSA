@@ -1,0 +1,2038 @@
+; ============================================================================
+; mc68882.z80 - Reworked Low-Level & Math Driver for MC68882 on Z180
+; ============================================================================
+; Target:       Z180 on RCBus-80 (standalone, RomWBW, or CP/M / Z-System)
+; FPU Mode:     8-bit Peripheral Interface (SIZ1=0, SIZ0=1, D31..D24 -> D7..D0)
+; Base Port:    0x40 (32-byte I/O window: 0x40..0x5F) - rev C, decision D11
+;
+; Calling Convention:
+;   AF : Clobbered. Carry (CY) = 1 on error/timeout; A = error code when CY=1.
+;   BC : Clobbered (loop/byte/timeout counters).
+;   DE : Clobbered (opcode word or response word: D = MSB, E = LSB).
+;   HL : Clobbered (source/destination RAM pointer).
+;   IX : Preserved across all library calls.
+;   IY : Preserved across all library calls.
+;
+; Notes:
+;   - All polling loops are bounded and return an error code with Carry set
+;     instead of hanging indefinitely.
+;   - FPU_READ_RESPONSE reads both MSB (base+0) and LSB (base+1) into D and E.
+;   - Double precision (64-bit IEEE-754) is stored in RAM in little-endian
+;     order ([ptr+0] = LSB .. [ptr+7] = MSB) and streamed to/from the FPU
+;     Operand CIR in big-endian order.
+;   - Verify every 16-bit opcode constant and CIR dialog against the
+;     MC68881/MC68882 User's Manual and Motorola AN947 on target hardware.
+; ============================================================================
+
+FPU_BASE        EQU     040h            ; rev C: $40-$5F (docs/io-map.md, D11). This is
+                                        ; the default only: FPU_SET_BASE moves the
+                                        ; driver to any of the eight bases at run
+                                        ; time (D5, step 6). The offsets below are
+                                        ; fixed by the card and never move.
+
+; Coprocessor Interface Registers (CIRs)
+FPU_RESP_H      EQU     FPU_BASE + 00h  ; Response CIR MSB (Read)
+FPU_RESP_L      EQU     FPU_BASE + 01h  ; Response CIR LSB (Read)
+FPU_CTRL_H      EQU     FPU_BASE + 02h  ; Control CIR MSB (Write)
+FPU_CTRL_L      EQU     FPU_BASE + 03h  ; Control CIR LSB (Write)
+FPU_SAVE_H      EQU     FPU_BASE + 04h  ; Save CIR MSB (Read)
+FPU_SAVE_L      EQU     FPU_BASE + 05h  ; Save CIR LSB (Read)
+FPU_REST_H      EQU     FPU_BASE + 06h  ; Restore CIR MSB (R/W)
+FPU_REST_L      EQU     FPU_BASE + 07h  ; Restore CIR LSB (R/W)
+FPU_OPWD_H      EQU     FPU_BASE + 08h  ; Operation Word CIR MSB (Write)
+FPU_OPWD_L      EQU     FPU_BASE + 09h  ; Operation Word CIR LSB (Write)
+FPU_CMD_H       EQU     FPU_BASE + 0Ah  ; Command CIR MSB (Write)
+FPU_CMD_L       EQU     FPU_BASE + 0Bh  ; Command CIR LSB (Write)
+FPU_COND_H      EQU     FPU_BASE + 0Eh  ; Condition CIR MSB (Write)
+FPU_COND_L      EQU     FPU_BASE + 0Fh  ; Condition CIR LSB (Write)
+FPU_OPER_0      EQU     FPU_BASE + 10h  ; Operand CIR Byte 0 (MSB)
+FPU_OPER_1      EQU     FPU_BASE + 11h  ; Operand CIR Byte 1
+FPU_OPER_2      EQU     FPU_BASE + 12h  ; Operand CIR Byte 2
+FPU_OPER_3      EQU     FPU_BASE + 13h  ; Operand CIR Byte 3 (LSB)
+FPU_RSEL_H      EQU     FPU_BASE + 14h  ; Register Select CIR MSB (Read)
+FPU_RSEL_L      EQU     FPU_BASE + 15h  ; Register Select CIR LSB (Read)
+
+; Error Codes returned in A when Carry (CY) is set
+ERR_NONE        EQU     000h
+ERR_TIMEOUT     EQU     001h            ; Polling loop exceeded retry budget
+ERR_NO_DEVICE   EQU     002h            ; Bus reads all 0xFF (no FPU / unmapped)
+ERR_BAD_SIZE    EQU     003h            ; Unexpected operand byte count in LSB
+ERR_UNEXP_RESP  EQU     004h            ; Unexpected response primitive
+ERR_NOT_IMPL    EQU     005h            ; Entry point reserved but not written yet
+ERR_BUSY        EQU     006h            ; Another context holds the FPU lock
+ERR_BAD_FMT     EQU     007h            ; Operand format not supported by the driver
+ERR_BAD_BASE    EQU     008h            ; Base port is not a multiple of $20
+
+; The largest state frame in this family: an MC68882 busy frame, $D4 bytes of
+; internal state plus the four byte header of 6.4.2. A buffer for FPU_SAVE
+; must be this big, because the size is not known until the format word has
+; been read and by then there is nowhere else to put the frame.
+FRAME_MAX       EQU     0D8h
+
+; Response CIR MSB flags / primitive classes (verify against AN947 / UM)
+RESP_CA_BIT     EQU     7               ; Bit 7 = Come Again (1 = still busy)
+; Evaluate <ea> and transfer data primitives, upper byte, CA masked off.
+; The MC68882 answers single, double and extended with CA clear where the
+; MC68881 sets it (User's Manual 7.5.1.2), and CA is the only difference
+; between the two chips' forms, so FPU_WAIT_XFER masks bit 7 of the upper
+; byte before comparing and both chips are accepted. See Table 7-7 and
+; docs/fpu-protocol.md section A. The upper byte moves with the
+; operand size, because operands over four bytes are memory only: $15/$95
+; for a single, $16/$96 for a double, $31/$B1 and $32/$B2 outbound.
+RESP_PRIM_XFER_TO   EQU 016h            ; $1608 in: transfer a double TO the FPU
+RESP_PRIM_XFER_FROM EQU 032h            ; $3208 in: transfer a double FROM the FPU
+DOUBLE_BYTE_LEN EQU     008h            ; 64-bit IEEE-754 double = 8 bytes
+
+; Default retry limit for bounded polls (tune to Z180 clock & operation time)
+POLL_RETRIES    EQU     08000h
+; How many times FPU_SEQ_RR spins on the response port waiting for the chip to
+; finish the previous command before it gives up and unwinds to the general
+; path. A spin is about 130 T-states with this card's wait states, so 200 is
+; roughly 1.4 ms, far longer than the slowest operation the chip has (FSINCOS,
+; 18.2 us at 25 MHz). It is a budget against a stuck chip, not a timeout.
+SEQ_SPIN        EQU     200
+
+; MC68882 16-bit Command Opcodes (64-bit double <ea> -> FP0/FP1; verify on HW)
+CMD_FMOVE_IN0   EQU     05400h          ; FMOVE.D <ea>, FP0
+CMD_FMOVE_IN1   EQU     05480h          ; FMOVE.D <ea>, FP1
+CMD_FMOVE_OUT0  EQU     07400h          ; FMOVE.D FP0, <ea>
+CMD_FMOVE_OUT1  EQU     07480h          ; FMOVE.D FP1, <ea>
+CMD_FSQRT_0     EQU     05404h          ; FSQRT.D <ea>, FP0
+CMD_FETOX_0     EQU     05410h          ; FETOX.D <ea>, FP0
+CMD_FLOGN_0     EQU     05414h          ; FLOGN.D <ea>, FP0
+CMD_FLOG10_0    EQU     05415h          ; FLOG10.D <ea>, FP0
+CMD_FSIN_0      EQU     0540Eh          ; FSIN.D <ea>, FP0
+CMD_FCOS_0      EQU     0541Dh          ; FCOS.D <ea>, FP0
+CMD_FTAN_0      EQU     0540Fh          ; FTAN.D <ea>, FP0
+CMD_FATAN_0     EQU     0540Ah          ; FATAN.D <ea>, FP0
+CMD_FSINCOS_10  EQU     05431h          ; FSINCOS.D <ea>, FP1:FP0
+CMD_FADD_0      EQU     05422h          ; FADD.D <ea>, FP0
+CMD_FSUB_0      EQU     05428h          ; FSUB.D <ea>, FP0
+CMD_FMUL_0      EQU     05423h          ; FMUL.D <ea>, FP0
+CMD_FDIV_0      EQU     05420h          ; FDIV.D <ea>, FP0
+CMD_CONST_PI0   EQU     05C00h          ; FMOVECR #0x00, FP0
+CMD_CONST_E0    EQU     05C0Ch          ; FMOVECR #0x0C, FP0
+
+; ----------------------------------------------------------------------------
+; Command word fields, confirmed against the User's Manual 7.5.1 and verified
+; end to end against the device model (open issue F3).
+;
+;   bits 15-13  opclass: 000 register to register, 010 external to register,
+;               011 register to external
+;   bits 12-10  for opclass 000 the source register; for 010 and 011 the
+;               format of the external operand (the source specifier)
+;   bits  9-7   the destination register
+;   bits  6-0   the opmode
+; ----------------------------------------------------------------------------
+OPCLASS_RR      EQU     00000h          ; 000 register to register, no operand
+OPCLASS_EA_TO   EQU     04000h          ; 010 external operand -> register
+OPCLASS_EA_FROM EQU     06000h          ; 011 register -> external operand
+
+; Source specifier, bits 12-10, with the operand size each one implies.
+; Packed decimal is decoded here but not supported: it needs BCD conversion
+; the driver does not do, so FPU_FMT_LEN rejects it.
+FMT_LONG        EQU     0               ; long word integer, 4 bytes
+FMT_SINGLE      EQU     1               ; single precision, 4 bytes
+FMT_EXTENDED    EQU     2               ; extended precision, 12 bytes
+FMT_PACKED      EQU     3               ; packed decimal, 12 bytes, unsupported
+FMT_WORD        EQU     4               ; word integer, 2 bytes
+FMT_DOUBLE      EQU     5               ; double precision, 8 bytes
+FMT_BYTE        EQU     6               ; byte integer, 1 byte
+
+; Opmodes, bits 6-0. Only the ones this driver names are listed; any opmode
+; can be passed to FPU_OP_RR as part of a complete command word.
+OPM_FMOVE       EQU     000h
+OPM_FINT        EQU     001h
+OPM_FINTRZ      EQU     003h
+OPM_FSQRT       EQU     004h
+OPM_FATAN       EQU     00Ah
+OPM_FSIN        EQU     00Eh
+OPM_FTAN        EQU     00Fh
+OPM_FETOX       EQU     010h
+OPM_FLOGN       EQU     014h
+OPM_FLOG10      EQU     015h
+OPM_FABS        EQU     018h
+OPM_FNEG        EQU     01Ah
+OPM_FCOS        EQU     01Dh
+; Added for software/mathlib: the rest of the one-instruction maths the
+; MC68882 carries. The driver has no entry of its own for these; they go out
+; through FPU_OP_RR like any other opmode.
+OPM_FSINH       EQU     002h            ; hyperbolic sine
+OPM_FTANH       EQU     009h            ; hyperbolic tangent
+OPM_FASIN       EQU     00Ch            ; arc sine
+OPM_FTWOTOX     EQU     011h            ; 2 to the power x
+OPM_FTENTOX     EQU     012h            ; 10 to the power x
+OPM_FLOG2       EQU     016h            ; log base 2
+OPM_FCOSH       EQU     019h            ; hyperbolic cosine
+OPM_FACOS       EQU     01Ch            ; arc cosine
+OPM_FDIV        EQU     020h
+OPM_FADD        EQU     022h
+OPM_FMUL        EQU     023h
+OPM_FSUB        EQU     028h
+OPM_FCMP        EQU     038h
+OPM_FTST        EQU     03Ah
+
+; ----------------------------------------------------------------------------
+; Conditional predicates for the Condition CIR (User's Manual 7.2.7 and the
+; conditional test table in section 3). Six bits, written to the low byte.
+;
+; $00-$0F are the IEEE aware tests (User's Manual 4.4.2) and $10-$1F the
+; IEEE nonaware ones (4.4.1). The two sets share the same boolean
+; expressions. The nonaware set signals BSUN when the comparison was
+; unordered, which with the FPCR exception enables clear sets a bit in the
+; FPSR and carries on rather than taking a trap; the aware set never signals
+; at all. The names are the right way round above and read backwards: code
+; that is aware of IEEE unordered results wants a defined answer and no
+; exception, and code that is not wants to be told. Where no NaN can arise
+; both sets give the same answer and the aware set is the better default.
+; ----------------------------------------------------------------------------
+PRED_F          EQU     000h            ; always false
+PRED_EQ         EQU     001h            ; equal
+PRED_OGT        EQU     002h            ; ordered greater than
+PRED_OGE        EQU     003h            ; ordered greater than or equal
+PRED_OLT        EQU     004h            ; ordered less than
+PRED_OLE        EQU     005h            ; ordered less than or equal
+PRED_OGL        EQU     006h            ; ordered greater or less than
+PRED_OR         EQU     007h            ; ordered
+PRED_UN         EQU     008h            ; unordered
+PRED_UEQ        EQU     009h            ; unordered or equal
+PRED_UGT        EQU     00Ah            ; unordered or greater than
+PRED_UGE        EQU     00Bh            ; unordered or greater or equal
+PRED_ULT        EQU     00Ch            ; unordered or less than
+PRED_ULE        EQU     00Dh            ; unordered or less or equal
+PRED_NE         EQU     00Eh            ; not equal
+PRED_T          EQU     00Fh            ; always true
+PRED_SIGNAL     EQU     010h            ; OR this in for the nonaware form,
+                                        ; which signals BSUN on unordered
+PRED_GT         EQU     012h            ; greater than, signals on unordered
+PRED_GE         EQU     013h
+PRED_LT         EQU     014h
+PRED_LE         EQU     015h
+
+; A null primitive's low byte carries PF in bit 1 and TF in bit 0. PF is the
+; only thing that separates "idle, nothing expected" ($0802) from
+; "executing, no service wanted" ($0800), so a routine that must know the
+; FPU is free has to test it; come-again alone is not enough. TF is the
+; answer to a conditional predicate.
+NULL_PF_BIT     EQU     1
+NULL_TF_BIT     EQU     0
+
+; ============================================================================
+; Public jump table. Keep this first in the module and keep the order: a
+; caller reaches a routine as module base + 3 * index, so inserting an entry
+; anywhere but the end moves every entry after it. Merged from
+; references/prior/mc68882_romwbw.z80 (F2); the order there is preserved so
+; that anything already written against it still lands in the right place.
+; ============================================================================
+FPU_JT_INIT:    JP      FPU_INIT        ;  0
+FPU_JT_LOAD0:   JP      FPU_LOAD_FP0    ;  1
+FPU_JT_STORE0:  JP      FPU_STORE_FP0   ;  2
+FPU_JT_STORE1:  JP      FPU_STORE_FP1   ;  3
+FPU_JT_SIN:     JP      FPU_SIN         ;  4
+FPU_JT_COS:     JP      FPU_COS         ;  5
+FPU_JT_SINCOS:  JP      FPU_SINCOS      ;  6
+FPU_JT_TAN:     JP      FPU_TAN         ;  7
+FPU_JT_ATAN:    JP      FPU_ATAN        ;  8
+FPU_JT_LOGN:    JP      FPU_LOGN        ;  9
+FPU_JT_LOG10:   JP      FPU_LOG10       ; 10
+FPU_JT_ETOX:    JP      FPU_ETOX        ; 11
+FPU_JT_SQRT:    JP      FPU_SQRT        ; 12
+FPU_JT_ADD:     JP      FPU_ADD         ; 13
+FPU_JT_SUB:     JP      FPU_SUB         ; 14
+FPU_JT_MUL:     JP      FPU_MUL         ; 15
+FPU_JT_DIV:     JP      FPU_DIV         ; 16
+FPU_JT_PI:      JP      FPU_LOAD_PI     ; 17
+FPU_JT_E:       JP      FPU_LOAD_E      ; 18
+FPU_JT_SAVE:    JP      FPU_SAVE        ; 19
+FPU_JT_RESTORE: JP      FPU_RESTORE     ; 20
+
+; Added for step 4 (register-to-register, the other operand formats and the
+; Condition CIR) and step 5 (the fixed-sequence path). These go after entry
+; 20, never between the existing ones: a caller reaches a routine as module
+; base + 3 * index, so an insertion anywhere else moves every entry after it.
+FPU_JT_OP_RR:   JP      FPU_OP_RR       ; 21
+FPU_JT_SEQ_RR:  JP      FPU_SEQ_RR      ; 22
+FPU_JT_LOADN:   JP      FPU_LOAD_FPN    ; 23
+FPU_JT_STOREN:  JP      FPU_STORE_FPN   ; 24
+FPU_JT_TESTCC:  JP      FPU_TEST_COND   ; 25
+FPU_JT_BUILDRR: JP      FPU_BUILD_RR    ; 26
+FPU_JT_SETBASE: JP      FPU_SET_BASE    ; 27
+FPU_JT_FLOAD:   JP      FPU_FAST_LOAD_I ; 28, caller holds the lock
+FPU_JT_FSTORE:  JP      FPU_FAST_STORE_I; 29, caller holds the lock
+
+; ============================================================================
+; FPU_SAVE / FPU_RESTORE: reserved, not written yet.
+;
+; The versions in references/prior/mc68882_romwbw.z80 stream the state frame
+; through the Save and Restore CIRs. That is the wrong register: the Save CIR
+; returns only the format word, and after reading an idle or busy format word
+; the next access must be to the Operand CIR, which is what carries the frame
+; (User's Manual 7.2.3 and 7.2.4). They were not merged. Writing correct ones
+; needs the frame format from 6.4.2 and 4.x: the Save CIR answers $0018 save
+; null frame, $0118 not ready come again, $0218 illegal take format
+; exception, $XX18 save idle frame or $XXB4 save busy frame, where XX is the
+; version number and the low byte is the size of the internal state, so the
+; frame is that many bytes plus a four byte header. The idle frame is 28
+; bytes on an MC68881 and 60 on an MC68882, the busy frame 184 and 216, so
+; the size must be taken from the format word rather than assumed.
+;
+; These two entries exist now so that filling them in later does not move
+; entries 0 to 18.
+; ============================================================================
+; ----------------------------------------------------------------------------
+; FPU_SAVE - save the FPU's internal state into a buffer.
+; Entry: HL = the buffer, which must be at least FRAME_MAX bytes.
+; Exit:  CY=0 with BC = the number of bytes written, 4 for a null frame.
+;        CY=1 with A = an error code.
+;
+; 7.2.3 gives the sequence. Reading the Save CIR suspends whatever is running
+; and starts the save; the word that comes back says what to do:
+;
+;       $0018   save a null frame: the state has not changed since reset or
+;               the last null restore, so there is nothing to carry
+;       $0118   not ready, come again: read the Save CIR again
+;       $0218   illegal: a save is already in progress. Abort and give up.
+;       $XX18   save an idle frame, XX = the version number
+;       $XXB4   save a busy frame
+;
+; The low byte of the format word is the size of the internal state and 6.4.2
+; says the frame is that many bytes plus a four byte header, whose first word
+; is the format word and whose second is reserved for alignment. The size is
+; read rather than assumed because it differs between the two chips: the
+; MC68882's idle and busy frames carry 32 bytes more than the MC68881's, $38
+; and $D4 against $18 and $B4. Anything that hardcodes a length works on one
+; chip and corrupts memory on the other.
+;
+; The frame itself comes through the Operand CIR, most significant byte
+; first, cycling the four ports, and goes into memory in the order it
+; arrives. That is not what FPU_READ_OPERAND does: a floating-point operand
+; is a number and gets reversed on the way into memory, whereas a state frame
+; is a byte stream that has to keep its order so FRESTORE can hand it back.
+; Hence FPU_READ_FRAME below.
+; ----------------------------------------------------------------------------
+FPU_SAVE:
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_SAVE_I
+        JP      FPU_LOCK_PUT_CC
+
+FPU_SAVE_I:
+        PUSH    HL                      ; the buffer
+        LD      BC, POLL_RETRIES
+FPU_SV_POLL:
+IOP_SAVE_H:
+        IN      A, (FPU_SAVE_H)
+        LD      D, A
+IOP_SAVE_L:
+        IN      A, (FPU_SAVE_L)
+        LD      E, A                    ; DE = the format word
+        LD      A, D
+        CP      0FFh                    ; nothing in the socket reads as all
+        JR      Z, FPU_SV_NODEV         ; ones on every port
+        CP      001h                    ; not ready, come again?
+        JR      NZ, FPU_SV_GOT
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, FPU_SV_POLL
+        POP     HL
+        LD      A, ERR_TIMEOUT
+        SCF
+        RET
+FPU_SV_NODEV:
+        LD      A, E
+        CP      0FFh
+        JR      NZ, FPU_SV_GOT          ; only the high byte: a real answer
+        POP     HL
+        LD      A, ERR_NO_DEVICE
+        SCF
+        RET
+FPU_SV_GOT:
+        LD      A, D
+        CP      002h                    ; illegal, take a format exception
+        JR      Z, FPU_SV_ILLEGAL
+
+        POP     HL
+        LD      (HL), D                 ; the format word, MSB first, as it
+        INC     HL                      ; goes into memory
+        LD      (HL), E
+        INC     HL
+        XOR     A
+        LD      (HL), A                 ; the reserved word: 6.4.2 says it is
+        INC     HL                      ; there only to keep the frame long
+        LD      (HL), A                 ; word aligned, so zero will do
+        INC     HL
+        LD      A, D
+        OR      A                       ; version 0 is the null frame, and
+        JR      Z, FPU_SV_NULL          ; nothing follows the header
+
+        LD      C, E                    ; the size, straight from the chip
+        CALL    FPU_READ_FRAME
+        RET     C
+        LD      A, E                    ; the length: header plus the state
+        ADD     A, 4
+        LD      C, A
+        LD      B, 0
+        JR      NC, FPU_SV_RET
+        INC     B                       ; a busy frame can exceed 255 bytes
+FPU_SV_RET:
+        OR      A                       ; clear carry
+        RET
+FPU_SV_NULL:
+        LD      BC, 00004h              ; the header and nothing else
+        OR      A
+        RET
+FPU_SV_ILLEGAL:
+        POP     HL
+        CALL    FPU_ABORT               ; 7.2.3: an abort puts it back to idle
+        LD      A, ERR_UNEXP_RESP
+        SCF
+        RET
+
+; ----------------------------------------------------------------------------
+; FPU_RESTORE - load the FPU's internal state back from a buffer.
+; Entry: HL = a buffer FPU_SAVE filled.
+; Exit:  CY=0 and A=0, or CY=1 with an error code.
+;
+; 7.2.4: write the format word to the Restore CIR, then read the CIR back for
+; the verdict. A valid word reads back unchanged; an invalid one reads back as
+; the illegal value, and the right answer to that is an abort. After a
+; successful verification the frame goes out through the Operand CIR.
+;
+; A null frame needs no transfer: writing it resets the programmer's model,
+; which is the whole point of saving one.
+; ----------------------------------------------------------------------------
+FPU_RESTORE:
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_RESTORE_I
+        JP      FPU_LOCK_PUT_CC
+
+FPU_RESTORE_I:
+        LD      D, (HL)                 ; the format word as FPU_SAVE left it
+        INC     HL
+        LD      E, (HL)
+        INC     HL
+        INC     HL                      ; step over the reserved word
+        INC     HL
+        PUSH    HL                      ; HL -> the state itself
+        PUSH    DE
+        LD      A, D
+IOP_REST_WH:
+        OUT     (FPU_REST_H), A
+        LD      A, E
+IOP_REST_WL:
+        OUT     (FPU_REST_L), A
+IOP_REST_RH:
+        IN      A, (FPU_REST_H)
+        LD      B, A
+IOP_REST_RL:
+        IN      A, (FPU_REST_L)
+        LD      C, A                    ; BC = the verdict
+        POP     DE
+        LD      A, B
+        CP      D
+        JR      NZ, FPU_RS_BAD
+        LD      A, C
+        CP      E
+        JR      NZ, FPU_RS_BAD          ; not what was written: rejected
+
+        LD      A, D
+        OR      A                       ; version 0: a null frame, and the
+        JR      Z, FPU_RS_NULL          ; FPU is already back at reset
+
+        POP     HL
+        LD      C, E                    ; the size, from the frame's own word
+        CALL    FPU_WRITE_FRAME
+        RET     C
+        XOR     A                       ; CY=0, A=0
+        RET
+FPU_RS_NULL:
+        POP     HL
+        XOR     A
+        RET
+FPU_RS_BAD:
+        POP     HL
+        CALL    FPU_ABORT               ; 7.2.4: the MPU aborts on a rejection
+        LD      A, ERR_UNEXP_RESP
+        SCF
+        RET
+
+; ----------------------------------------------------------------------------
+; FPU_READ_FRAME / FPU_WRITE_FRAME - move C bytes of a state frame through
+; the Operand CIR. WRITE walks memory forwards from HL; READ walks backwards
+; a long word at a time, for the reason set out above FPU_READ_FRAME.
+; Entry: HL = the first byte, C = the count, 1 to 255.
+; Exit:  CY=0, HL past the end.
+;
+; The four ports are cycled $10, $11, $12, $13 and round again, because in an
+; 8-bit port every byte of the 32-bit Operand CIR has its own address
+; (10.1.3) and the FPU expects the group boundaries to line up. Interrupts
+; stay off for the whole frame: a 60 byte frame is about 60 us and there is
+; no safe place to let go in the middle of a transfer the FPU is counting.
+; ----------------------------------------------------------------------------
+; The FPCP hands the state frame back HIGHEST long word first, because a
+; 68020 saves with -(An) and so stores it walking down memory. Reading it
+; forwards and storing it forwards leaves the frame reversed in memory, and
+; FRESTORE, which 6.4.4 says takes "the long word at the lowest address"
+; first, then feeds the chip a scrambled state. The chip accepts the format
+; word, goes idle, and reports a pre-instruction exception on the next
+; command, which is how this was found.
+;
+; Measured on the board 2026-12-26: save a frame, restore it, save again, and
+; 11 of the 14 long words come back in reverse order against 4 in place. The
+; three that differ either way are the command/condition and exceptional
+; operand fields, which the restore itself changes. See F6 in
+; docs/known-issues.md.
+;
+; So this walks the buffer backwards a long word at a time, byte order inside
+; each long word kept, which leaves the canonical frame of Figure 6-5 in
+; memory. That is the layout FRESTORE wants and the layout anything else
+; would expect to find.
+FPU_READ_FRAME:
+        LD      A, C
+        OR      A
+        RET     Z                       ; nothing to do, carry already clear
+        AND     003h                    ; whole long words only: a reversal
+        JR      NZ, FPU_RF_BADSIZE      ; by long word needs nothing else
+        PUSH    DE
+        LD      A, C
+        RRCA
+        RRCA
+        AND     03Fh
+        LD      D, A                    ; D = how many long words
+        LD      A, C
+        SUB     4
+        LD      C, A
+        LD      B, 0
+        ADD     HL, BC                  ; HL -> the LAST long word
+        LD      B, D                    ; B = the loop count
+        POP     DE
+        CALL    FPU_ENTER_CRIT
+        PUSH    AF
+FPU_RF_GROUP:
+IOP_FRM_R0:
+        IN      A, (FPU_OPER_0)
+        LD      (HL), A
+        INC     HL
+IOP_FRM_R1:
+        IN      A, (FPU_OPER_1)
+        LD      (HL), A
+        INC     HL
+IOP_FRM_R2:
+        IN      A, (FPU_OPER_2)
+        LD      (HL), A
+        INC     HL
+IOP_FRM_R3:
+        IN      A, (FPU_OPER_3)
+        LD      (HL), A
+        PUSH    DE                      ; DE carries the caller's format word
+        LD      DE, 0FFF9h              ; -7: back to the previous long word
+        ADD     HL, DE
+        POP     DE
+        DJNZ    FPU_RF_GROUP
+FPU_RF_DONE:
+        POP     AF
+        JP      FPU_EXIT_CRIT
+FPU_RF_BADSIZE:
+        LD      A, ERR_BAD_SIZE
+        SCF
+        RET
+
+FPU_WRITE_FRAME:
+        LD      A, C
+        OR      A
+        RET     Z
+        CALL    FPU_ENTER_CRIT
+        PUSH    AF
+FPU_WF_GROUP:
+        LD      A, (HL)
+IOP_FRM_W0:
+        OUT     (FPU_OPER_0), A
+        INC     HL
+        DEC     C
+        JR      Z, FPU_WF_DONE
+        LD      A, (HL)
+IOP_FRM_W1:
+        OUT     (FPU_OPER_1), A
+        INC     HL
+        DEC     C
+        JR      Z, FPU_WF_DONE
+        LD      A, (HL)
+IOP_FRM_W2:
+        OUT     (FPU_OPER_2), A
+        INC     HL
+        DEC     C
+        JR      Z, FPU_WF_DONE
+        LD      A, (HL)
+IOP_FRM_W3:
+        OUT     (FPU_OPER_3), A
+        INC     HL
+        DEC     C
+        JR      NZ, FPU_WF_GROUP
+FPU_WF_DONE:
+        POP     AF
+        JP      FPU_EXIT_CRIT
+
+; ============================================================================
+; FPU_ENTER_CRIT / FPU_EXIT_CRIT: hold off interrupts across a multi-byte
+; operand transfer, leaving them as they were found.
+;
+; Merged from the prior module, where they could not work: FPU_ENTER_CRIT
+; did PUSH AF then RET, so the RET popped the pushed AF into PC and jumped
+; into whatever the accumulator and flags happened to spell. The pair is
+; rewritten to carry the state in A instead of across the stack.
+;
+; Known Z80 and Z180 erratum: if an interrupt is accepted during LD A,I the
+; P/V flag is cleared whatever IFF2 held. The window is one instruction and
+; the consequence is that interrupts are left masked until the caller's next
+; EI, so a caller that cannot tolerate that should mask them itself and
+; ignore the returned value.
+;
+; FPU_ENTER_CRIT exit: A = 0 if interrupts were already off, 1 if they were
+;                      on. Hand that value back to FPU_EXIT_CRIT unchanged.
+; FPU_EXIT_CRIT entry: A = the value FPU_ENTER_CRIT returned. Clears carry.
+; ============================================================================
+FPU_ENTER_CRIT:
+        LD      A, I                    ; P/V := IFF2
+        DI
+        LD      A, 0                    ; LD does not disturb P/V
+        RET     PO                      ; P/V = 0: interrupts were already off
+        INC     A
+        RET
+
+FPU_EXIT_CRIT:
+        OR      A                       ; also clears carry
+        RET     Z
+        EI
+        RET
+
+; ============================================================================
+; The FPU lock. One byte, held for the length of a whole dialog, so that two
+; contexts cannot have a dialog open at once. The interrupt mask above is
+; too narrow for that on its own: it covers the eight bytes of an operand
+; transfer, about 9 microseconds, but a dialog also contains bounded polling
+; that can run to roughly 71 ms before it gives up, and holding interrupts
+; off that long would break serial I/O and the system timer. So the lock
+; carries the mutual exclusion and interrupts stay enabled through the slow
+; part; the mask is only held across the byte streaming, where an interrupt
+; landing mid-operand would corrupt the transfer.
+;
+; Every public entry takes the lock once and releases it on the way out. The
+; routines they call internally, the ones ending in _I and the helpers below
+; them, never touch the lock, so a public entry that calls another routine's
+; internals cannot deadlock against itself.
+;
+; A context that finds the lock held gets ERR_BUSY rather than waiting. An
+; interrupt handler that wants the FPU should test it and give up, not spin:
+; the holder cannot make progress while the handler runs.
+;
+; This is one byte of RAM in the module, so the module has to live in RAM.
+; A ROM-resident build would need the byte moved to a fixed scratch address.
+; ============================================================================
+FPU_LOCK:
+        DEFB    0
+
+; FPU_LOCK_GET: take the lock. The test and set is done with interrupts
+;               masked, which is a handful of T-states, not the dialog.
+; Exit:  CY=0 lock taken; CY=1 with A = ERR_BUSY if another context holds it.
+;        A does not survive this call even on success: it comes back holding
+;        the interrupt state, so a public entry whose argument arrives in A
+;        has to move it to B, C, D, E, H or L before calling.
+;        Only A and the flags are touched. Keeping BC, DE and HL intact
+;        matters: callers hold operands and opcodes in them across this call,
+;        and an earlier version that stashed the interrupt state in B sent
+;        FADD out as $0022 instead of $5422.
+FPU_LOCK_GET:
+        CALL    FPU_ENTER_CRIT          ; A = interrupt state before masking
+        PUSH    AF
+        LD      A, (FPU_LOCK)
+        OR      A
+        JR      NZ, FPU_LG_BUSY
+        LD      A, 1
+        LD      (FPU_LOCK), A
+        POP     AF
+        CALL    FPU_EXIT_CRIT           ; clears carry
+        RET
+FPU_LG_BUSY:
+        POP     AF
+        CALL    FPU_EXIT_CRIT
+        LD      A, ERR_BUSY
+        SCF
+        RET
+
+; FPU_LOCK_PUT: release the lock. Flags and A are clobbered.
+FPU_LOCK_PUT:
+        XOR     A
+        LD      (FPU_LOCK), A
+        RET
+
+; FPU_LOCK_PUT_CC: release the lock, leaving carry and A exactly as they
+;                  were, so a public entry can tail-call it and still return
+;                  its routine's result.
+FPU_LOCK_PUT_CC:
+        PUSH    AF
+        XOR     A
+        LD      (FPU_LOCK), A
+        POP     AF
+        RET
+
+; ============================================================================
+; FPU_READ_RESPONSE: Read complete 16-bit Response CIR (MSB then LSB).
+; Exit:  D = Response MSB (port FPU_RESP_H)
+;        E = Response LSB (port FPU_RESP_L)
+;        AF clobbered
+; ============================================================================
+FPU_READ_RESPONSE:
+IOP_RESP_H_A:
+        IN      A, (FPU_RESP_H)
+        LD      D, A
+IOP_RESP_L_A:
+        IN      A, (FPU_RESP_L)
+        LD      E, A
+        RET
+
+; ============================================================================
+; FPU_ABORT: Write abort to Control CIR (0x0001) and wait bounded for idle.
+;
+; Only call this when the Response CIR shows a dialog is actually open. The
+; MC68882 recognises the AB bit only inside the window that runs from a
+; command CIR write to the last CIR access that command needs; outside it
+; the result is undefined (User's Manual 7.2.2). The MC68881 accepts an
+; abort at any time, so unconditional aborts are MC68881 behaviour.
+; FPU_INIT decides whether the window is open before calling this.
+;
+; Exit:  CY=0 on success; CY=1 with A = ERR_TIMEOUT or ERR_NO_DEVICE
+; ============================================================================
+FPU_ABORT:
+        XOR     A
+IOP_CTRL_H:
+        OUT     (FPU_CTRL_H), A
+        LD      A, 001h
+IOP_CTRL_L:
+        OUT     (FPU_CTRL_L), A
+        JP      FPU_WAIT_IDLE
+
+; ============================================================================
+; FPU_WAIT_IDLE: Poll the Response CIR, bounded, until the FPU says it is
+;                idle: a null primitive with come-again clear and PF set.
+;
+; Come-again clear on its own is not idle. A transfer request for a double
+; reads $1608, which has CA clear, and in the middle of an operand transfer
+; the FPU answers $0800, null with PF clear. Both mean a dialog is open and
+; the Command CIR must not be written. Testing PF as well is what makes this
+; routine safe to call before writing a command: an error path that returned
+; while a dialog was open used to leave the next FPU_SEND_CMD free to write
+; into it, which the FPU answers with a protocol violation.
+;
+; A non-null primitive with CA clear is reported at once rather than polled
+; on, because it is a request for service that will not clear by waiting.
+;
+; Exit:  CY=0, DE = last 16-bit response word (D = MSB, E = LSB)
+;        CY=1, A  = ERR_TIMEOUT, ERR_NO_DEVICE or ERR_UNEXP_RESP
+; ============================================================================
+FPU_WAIT_IDLE:
+        LD      BC, POLL_RETRIES
+FPU_WI_LOOP:
+        CALL    FPU_READ_RESPONSE
+        LD      A, D
+        CP      0FFh
+        JR      NZ, FPU_WI_CHK_CA
+        LD      A, E
+        CP      0FFh
+        JR      Z, FPU_WI_NEXT          ; Keep retrying briefly in case of transient FF
+FPU_WI_CHK_CA:
+        BIT     RESP_CA_BIT, D          ; Is Come-Again (busy) bit set?
+        JR      NZ, FPU_WI_NEXT
+        LD      A, D
+        AND     0FEh                    ; $09 -> $08: IA is not this driver's business
+        CP      008h                    ; null primitive?
+        JR      NZ, FPU_WI_OPEN         ; no: a dialog is open and wants service
+        BIT     NULL_PF_BIT, E          ; PF: nothing executing, nothing expected
+        JR      NZ, FPU_WI_READY
+FPU_WI_NEXT:
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, FPU_WI_LOOP
+        ; Final check: if both bytes stayed 0xFF, report missing device
+        LD      A, D
+        AND     E
+        CP      0FFh
+        JR      Z, FPU_WI_NODEV
+        LD      A, ERR_TIMEOUT
+        SCF
+        RET
+FPU_WI_NODEV:
+        LD      A, ERR_NO_DEVICE
+        SCF
+        RET
+FPU_WI_OPEN:
+        LD      A, ERR_UNEXP_RESP
+        SCF
+        RET
+FPU_WI_READY:
+        OR      A                       ; Clear Carry
+        RET
+
+; ============================================================================
+; FPU_INIT: Verify the FPU is present and leave it ready to take a command.
+;
+; Reads the Response CIR before writing anything. A read of the Response CIR
+; is legal whatever state the FPU is in (7.2.1), while a write to the Control
+; CIR is only honoured inside an abort window (7.2.2), so reading first is
+; the only order that is correct on an MC68882. On a healthy power-up this
+; routine never writes the Control CIR at all.
+;
+; The response decides what to do:
+;   both bytes $FF    nothing is driving the bus: no FPU fitted, or the card
+;                     is not selected. Reported without touching the FPU.
+;   CA set            an instruction is in flight, or a command was written
+;                     while the FPU was busy and is being held. A command CIR
+;                     write has happened and has not finished, so the abort
+;                     window is open.
+;   null, CA clear    $08xx or $09xx: the FPU wants nothing and will take a
+;                     command. Nothing to abort.
+;   anything else     an open dialog waiting on us: a transfer request, an
+;                     exception, or a protocol violation. Same as CA set, the
+;                     window is open.
+;
+; (Extend FPCR setup here once the FPCR load dialog is verified. Leaving the
+; FPCR exception enables clear is what keeps the PC bit out of the primitives
+; and the Instruction Address CIR out of the driver: see docs/fpu-protocol.md
+; section E.)
+;
+; Exit:  CY=0, FPU present and ready, DE = the response word it settled on
+;        CY=1, A = ERR_NO_DEVICE, ERR_TIMEOUT or ERR_UNEXP_RESP
+; ============================================================================
+FPU_INIT:
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_INIT_I
+        JP      FPU_LOCK_PUT_CC
+
+FPU_INIT_I:
+        CALL    FPU_READ_RESPONSE
+        LD      A, D
+        AND     E                       ; $FF only if both bytes are $FF
+        CP      0FFh
+        JR      NZ, FPU_INIT_CHK
+        LD      A, ERR_NO_DEVICE
+        SCF
+        RET
+
+FPU_INIT_CHK:
+        BIT     RESP_CA_BIT, D          ; in flight, or a command held?
+        JR      NZ, FPU_INIT_ABORT
+        CALL    FPU_IS_NULL
+        JR      Z, FPU_INIT_OK          ; idle or running, nothing wanted
+
+FPU_INIT_ABORT:
+        CALL    FPU_ABORT               ; window is open, so this is honoured
+        RET     C
+        CALL    FPU_IS_NULL             ; did the abort leave a clean slate?
+        JR      Z, FPU_INIT_OK
+        LD      A, ERR_UNEXP_RESP
+        SCF
+        RET
+
+FPU_INIT_OK:
+        OR      A                       ; Clear Carry
+        RET
+
+; ============================================================================
+; FPU_IS_NULL: Test whether the response word in DE is a null primitive with
+;              Come-Again clear, i.e. the FPU is asking nothing of us.
+;              Null is function 01000 with bit 8 = IA, so the upper byte is
+;              $08 or $09 (Table 7-3 and Table 7-7).
+; Entry: D = response MSB
+; Exit:  Z set if null. A clobbered; DE preserved.
+; ============================================================================
+FPU_IS_NULL:
+        LD      A, D
+        CP      008h
+        RET     Z
+        CP      009h
+        RET
+
+; ============================================================================
+; FPU_SEND_CMD: Wait for FPU idle, then write 16-bit command in DE to
+;               Command CIR (MSB to FPU_CMD_H, LSB to FPU_CMD_L).
+; Entry: DE = 16-bit command word (D = MSB, E = LSB)
+; Exit:  CY=0 on success; CY=1 with A = error code
+; ============================================================================
+FPU_SEND_CMD:
+        PUSH    DE
+        CALL    FPU_WAIT_IDLE
+        POP     DE
+        RET     C
+        LD      A, D
+IOP_CMD_H_A:
+        OUT     (FPU_CMD_H), A
+        LD      A, E
+IOP_CMD_L_A:
+        OUT     (FPU_CMD_L), A
+        OR      A
+        RET
+
+; ============================================================================
+; FPU_WAIT_XFER: Poll the Response CIR, bounded, until the upper byte matches
+;                the expected transfer primitive and the length matches what
+;                the driver is about to stream.
+;
+; Entry: A = expected Response MSB, come-again masked off
+;        C = expected length in bytes
+; Exit:  CY=0, DE = 16-bit response word (D = MSB, E = LSB)
+;        CY=1, A  = ERR_TIMEOUT, ERR_BAD_SIZE or ERR_UNEXP_RESP
+;        HL is used as scratch, so callers that hold a pointer must save it.
+; ============================================================================
+FPU_WAIT_XFER:
+        LD      H, A                    ; expected MSB
+        LD      L, C                    ; expected length
+        LD      BC, POLL_RETRIES
+FPU_WX_LOOP:
+        CALL    FPU_READ_RESPONSE
+        LD      A, D
+        AND     07Fh                    ; mask CA: accept the MC68881 form too
+        CP      H
+        JR      Z, FPU_WX_MATCH_MSB
+        BIT     RESP_CA_BIT, D          ; Still busy/come-again?
+        JR      NZ, FPU_WX_NEXT
+        ; Non-busy, non-matching primitive: could be an exception or status
+        LD      A, ERR_UNEXP_RESP
+        SCF
+        RET
+FPU_WX_NEXT:
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, FPU_WX_LOOP
+        LD      A, ERR_TIMEOUT
+        SCF
+        RET
+FPU_WX_MATCH_MSB:
+        LD      A, E
+        CP      L
+        JR      NZ, FPU_WX_BADLEN
+        OR      A
+        RET
+FPU_WX_BADLEN:
+        LD      A, ERR_BAD_SIZE
+        SCF
+        RET
+
+; ============================================================================
+; FPU_XFER_MSB_IN / FPU_XFER_MSB_OUT: the Response CIR upper byte, with
+; come-again masked off, that a transfer of C bytes is answered with.
+;
+; The primitive's bits 10-8 carry the valid <ea> class, and that class
+; narrows for operands over four bytes because those are memory only. So the
+; upper byte moves with the operand size and it is not enough to match one
+; upper byte against several lengths: four bytes or fewer answer $15 inbound
+; and $31 outbound, longer ones $16 and $32 (docs/fpu-protocol.md section A,
+; User's Manual Table 7-7).
+;
+; Entry: C = length in bytes.  Exit: A = the upper byte. Flags clobbered.
+; ============================================================================
+FPU_XFER_MSB_IN:
+        LD      A, C
+        CP      005h
+        LD      A, 015h
+        RET     C
+        LD      A, 016h
+        RET
+
+FPU_XFER_MSB_OUT:
+        LD      A, C
+        CP      005h
+        LD      A, 031h
+        RET     C
+        LD      A, 032h
+        RET
+
+; ============================================================================
+; FPU_WRITE_OPERAND: stream C bytes from (HL) to the Operand CIR, most
+;                    significant byte first, cycling the four ports.
+;
+; The operand is held in RAM least significant byte first, which is how
+; z88dk, SDCC and Hi-Tech C all lay out a double, and how this driver
+; defines the layout for the other formats as well: an extended is twelve
+; bytes with the sign and exponent at [ptr+11], a long word integer four
+; bytes with its most significant byte at [ptr+3]. Pointing at the top byte
+; and walking down sends the big-endian order the FPU wants with no
+; byte-swapping (docs/fpu-protocol.md section B).
+;
+; The four ports are addressed in turn, offset $10 for the first byte of
+; each group of four, because in an 8-bit interface every byte of the 32-bit
+; Operand CIR is addressed separately (10.1.3). Lengths of 1 and 2 bytes use
+; only the first one or two ports.
+;
+; Interrupts are masked across the transfer and left as they were found: an
+; interrupt handler that touched the FPU in the middle of one would corrupt
+; it. The mask is held over the bytes only, not over the polling, which can
+; run far longer (decision D14).
+;
+; Entry: HL = pointer to the operand, least significant byte first
+;        C  = length in bytes, 1 to 12
+; Exit:  CY=0. A, BC, HL clobbered.
+; ============================================================================
+FPU_WRITE_OPERAND:
+        LD      B, 0
+        PUSH    BC
+        DEC     BC
+        ADD     HL, BC                  ; HL -> most significant byte
+        POP     BC
+        CALL    FPU_ENTER_CRIT
+        PUSH    AF
+FPU_WO_GROUP:
+        LD      A, (HL)
+IOP_OPW_0:
+        OUT     (FPU_OPER_0), A
+        DEC     HL
+        DEC     C
+        JR      Z, FPU_WO_DONE
+        LD      A, (HL)
+IOP_OPW_1:
+        OUT     (FPU_OPER_1), A
+        DEC     HL
+        DEC     C
+        JR      Z, FPU_WO_DONE
+        LD      A, (HL)
+IOP_OPW_2:
+        OUT     (FPU_OPER_2), A
+        DEC     HL
+        DEC     C
+        JR      Z, FPU_WO_DONE
+        LD      A, (HL)
+IOP_OPW_3:
+        OUT     (FPU_OPER_3), A
+        DEC     HL
+        DEC     C
+        JR      NZ, FPU_WO_GROUP
+FPU_WO_DONE:
+        POP     AF
+        JP      FPU_EXIT_CRIT           ; also clears carry
+
+; ============================================================================
+; FPU_READ_OPERAND: read C bytes from the Operand CIR into (HL), most
+;                   significant byte first, leaving the operand in RAM least
+;                   significant byte first. The mirror of FPU_WRITE_OPERAND;
+;                   the notes above apply unchanged.
+;
+; Entry: HL = pointer to the destination buffer, C = length in bytes
+; Exit:  CY=0. A, BC, HL clobbered.
+; ============================================================================
+FPU_READ_OPERAND:
+        LD      B, 0
+        PUSH    BC
+        DEC     BC
+        ADD     HL, BC                  ; HL -> most significant byte
+        POP     BC
+        CALL    FPU_ENTER_CRIT
+        PUSH    AF
+FPU_RO_GROUP:
+IOP_OPR_0:
+        IN      A, (FPU_OPER_0)
+        LD      (HL), A
+        DEC     HL
+        DEC     C
+        JR      Z, FPU_RO_DONE
+IOP_OPR_1:
+        IN      A, (FPU_OPER_1)
+        LD      (HL), A
+        DEC     HL
+        DEC     C
+        JR      Z, FPU_RO_DONE
+IOP_OPR_2:
+        IN      A, (FPU_OPER_2)
+        LD      (HL), A
+        DEC     HL
+        DEC     C
+        JR      Z, FPU_RO_DONE
+IOP_OPR_3:
+        IN      A, (FPU_OPER_3)
+        LD      (HL), A
+        DEC     HL
+        DEC     C
+        JR      NZ, FPU_RO_GROUP
+FPU_RO_DONE:
+        POP     AF
+        JP      FPU_EXIT_CRIT           ; also clears carry
+
+; ============================================================================
+; FPU_WRITE_DOUBLE / FPU_READ_DOUBLE: the double-precision case of the two
+; routines above, kept as named entries because most of the driver and both
+; diagnostics call them.
+;
+; Entry: HL = pointer to an 8-byte double in RAM, least significant byte first
+; Exit:  CY=0 on success; CY=1 with A = error code
+; ============================================================================
+FPU_WRITE_DOUBLE:
+        LD      C, DOUBLE_BYTE_LEN
+        LD      A, RESP_PRIM_XFER_TO
+        PUSH    HL
+        CALL    FPU_WAIT_XFER
+        POP     HL
+        RET     C
+        LD      C, DOUBLE_BYTE_LEN
+        JP      FPU_WRITE_OPERAND
+
+FPU_READ_DOUBLE:
+        LD      C, DOUBLE_BYTE_LEN
+        LD      A, RESP_PRIM_XFER_FROM
+        PUSH    HL
+        CALL    FPU_WAIT_XFER
+        POP     HL
+        RET     C
+        LD      C, DOUBLE_BYTE_LEN
+        JP      FPU_READ_OPERAND
+
+; ============================================================================
+; High-Level Operations (IX and IY preserved throughout)
+;
+; Each public entry takes the FPU lock once and releases it on the way out.
+; The _I routines are the same work without the lock, for use by the other
+; routines in this file; calling an _I routine from outside skips the mutual
+; exclusion and is only safe where the caller holds the lock already.
+; ============================================================================
+FPU_LOAD_FP0:
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_LOAD_FP0_I
+        JP      FPU_LOCK_PUT_CC
+
+FPU_LOAD_FP0_I:
+        LD      DE, CMD_FMOVE_IN0
+        CALL    FPU_SEND_CMD
+        RET     C
+        CALL    FPU_WRITE_DOUBLE
+        RET     C
+        JP      FPU_WAIT_IDLE
+
+FPU_STORE_FP0:
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_STORE_FP0_I
+        JP      FPU_LOCK_PUT_CC
+
+FPU_STORE_FP0_I:
+        LD      DE, CMD_FMOVE_OUT0
+        CALL    FPU_SEND_CMD
+        RET     C
+        CALL    FPU_READ_DOUBLE
+        RET     C
+        JP      FPU_WAIT_IDLE
+
+FPU_STORE_FP1:
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_STORE_FP1_I
+        JP      FPU_LOCK_PUT_CC
+
+FPU_STORE_FP1_I:
+        LD      DE, CMD_FMOVE_OUT1
+        CALL    FPU_SEND_CMD
+        RET     C
+        CALL    FPU_READ_DOUBLE
+        RET     C
+        JP      FPU_WAIT_IDLE
+
+; FPU_UNARY_OP: Run opcode in DE on double at (HL), store result at (IX).
+;               Internal: does not take the lock.
+; Entry: DE = 16-bit opcode, HL = &x, IX = &result (IX & IY preserved)
+; Exit:  CY=0 on success; CY=1 with A = error code
+FPU_UNARY_OP:
+        CALL    FPU_SEND_CMD
+        RET     C
+        CALL    FPU_WRITE_DOUBLE
+        RET     C
+        CALL    FPU_WAIT_IDLE
+        RET     C
+        PUSH    IX
+        POP     HL
+        JP      FPU_STORE_FP0_I
+
+; FPU_UNARY_LOCKED: shared entry for the one-argument operations below.
+; Entry: DE = opcode, HL = &x, IX = &result
+FPU_UNARY_LOCKED:
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_UNARY_OP
+        JP      FPU_LOCK_PUT_CC
+
+FPU_SIN:
+        LD      DE, CMD_FSIN_0
+        JP      FPU_UNARY_LOCKED
+
+FPU_COS:
+        LD      DE, CMD_FCOS_0
+        JP      FPU_UNARY_LOCKED
+
+FPU_TAN:
+        LD      DE, CMD_FTAN_0
+        JP      FPU_UNARY_LOCKED
+
+FPU_ATAN:
+        LD      DE, CMD_FATAN_0
+        JP      FPU_UNARY_LOCKED
+
+FPU_SQRT:
+        LD      DE, CMD_FSQRT_0
+        JP      FPU_UNARY_LOCKED
+
+FPU_LOGN:
+        LD      DE, CMD_FLOGN_0
+        JP      FPU_UNARY_LOCKED
+
+FPU_LOG10:
+        LD      DE, CMD_FLOG10_0
+        JP      FPU_UNARY_LOCKED
+
+FPU_ETOX:
+        LD      DE, CMD_FETOX_0
+        JP      FPU_UNARY_LOCKED
+
+; Entry: HL = &x, IX = &sin_out, IY = &cos_out (IX & IY preserved)
+FPU_SINCOS:
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_SINCOS_I
+        JP      FPU_LOCK_PUT_CC
+
+FPU_SINCOS_I:
+        LD      DE, CMD_FSINCOS_10
+        CALL    FPU_SEND_CMD
+        RET     C
+        CALL    FPU_WRITE_DOUBLE
+        RET     C
+        CALL    FPU_WAIT_IDLE
+        RET     C
+        PUSH    IX
+        POP     HL
+        CALL    FPU_STORE_FP0_I
+        RET     C
+        PUSH    IY
+        POP     HL
+        JP      FPU_STORE_FP1_I
+
+; Binary Ops: Entry HL = &a, DE = &b, IX = &result (IX & IY preserved)
+; BC carries the opcode into the shared body, because FPU_LOAD_FP0_I
+; clobbers DE and the pointer to b has to survive it as well.
+FPU_ADD:
+        LD      BC, CMD_FADD_0
+        JP      FPU_BINARY_LOCKED
+
+FPU_SUB:
+        LD      BC, CMD_FSUB_0
+        JP      FPU_BINARY_LOCKED
+
+FPU_MUL:
+        LD      BC, CMD_FMUL_0
+        JP      FPU_BINARY_LOCKED
+
+FPU_DIV:
+        LD      BC, CMD_FDIV_0
+        JP      FPU_BINARY_LOCKED
+
+FPU_BINARY_LOCKED:
+        CALL    FPU_LOCK_GET
+        RET     C
+        PUSH    BC                      ; opcode
+        PUSH    DE                      ; &b
+        CALL    FPU_LOAD_FP0_I          ; loads a from (HL) into FP0
+        POP     HL                      ; HL = &b
+        POP     DE                      ; DE = opcode
+        JR      C, FPU_BL_OUT           ; POP does not disturb carry
+        CALL    FPU_UNARY_OP
+FPU_BL_OUT:
+        JP      FPU_LOCK_PUT_CC
+
+FPU_LOAD_PI:
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_LOAD_PI_I
+        JP      FPU_LOCK_PUT_CC
+
+FPU_LOAD_PI_I:
+        LD      DE, CMD_CONST_PI0
+        CALL    FPU_SEND_CMD
+        RET     C
+        JP      FPU_WAIT_IDLE
+
+FPU_LOAD_E:
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_LOAD_E_I
+        JP      FPU_LOCK_PUT_CC
+
+FPU_LOAD_E_I:
+        LD      DE, CMD_CONST_E0
+        CALL    FPU_SEND_CMD
+        RET     C
+        JP      FPU_WAIT_IDLE
+
+; ============================================================================
+; Step 4: register-to-register operations, the other operand formats, and the
+; Condition CIR. Step 5: the fixed-sequence path.
+;
+; Why these matter is decision D3: an isolated operation costs about as much
+; as software floating point once the operand has crossed the 8-bit bus twice,
+; so the speed comes from keeping values in FP0-FP7 and chaining work inside
+; the FPU. That needs operations that name two FPU registers and no memory,
+; a way to get the odd value in and out in whatever format it is already in,
+; and a way to ask the FPU a yes-or-no question about a comparison.
+; ============================================================================
+
+; ============================================================================
+; FPU_BUILD_RR: assemble a command word from its fields.
+;
+; Entry: A = opmode (bits 6-0)
+;        B = source register 0-7, or the source specifier for an external
+;            operand (bits 12-10)
+;        C = destination register 0-7 (bits 9-7)
+; Exit:  DE = the command word, with opclass 000. OR $40 into D for an
+;        external operand into a register, $60 for a register out to an
+;        external operand. BC preserved, A clobbered, carry cleared.
+;
+; Most callers have a constant command word and do not need this; it is here
+; for code that picks registers at run time, and for the C wrappers in
+; software/mathlib, which will have the fields in variables.
+; ============================================================================
+FPU_BUILD_RR:
+        PUSH    BC
+        LD      E, A                    ; opmode
+        LD      A, B
+        AND     007h
+        ADD     A, A
+        ADD     A, A                    ; source field moves to bits 4-2 of the MSB
+        LD      D, A
+        LD      A, C
+        AND     007h
+        RRCA                            ; bit 0 -> bit 7, bits 2-1 -> bits 1-0
+        LD      B, A
+        AND     080h
+        OR      E
+        LD      E, A
+        LD      A, B
+        AND     003h
+        OR      D
+        LD      D, A
+        POP     BC
+        OR      A                       ; clear carry
+        RET
+
+; ============================================================================
+; FPU_FMT_LEN: how many bytes an operand of a given format occupies.
+;
+; Entry: A = source specifier 0-6
+; Exit:  CY=0 and A = the length in bytes
+;        CY=1 and A = ERR_BAD_FMT for packed decimal, which needs a BCD
+;        conversion this driver does not do, and for anything above 6.
+;        BC, DE and HL preserved.
+; ============================================================================
+FPU_FMT_LEN:
+        CP      007h
+        JR      NC, FPU_FL_BAD
+        CP      FMT_PACKED
+        JR      Z, FPU_FL_BAD
+        PUSH    HL
+        LD      HL, FPU_FMT_TAB
+        ADD     A, L
+        LD      L, A
+        JR      NC, FPU_FL_NOCARRY
+        INC     H
+FPU_FL_NOCARRY:
+        LD      A, (HL)
+        POP     HL
+        OR      A                       ; clears carry; no entry is zero
+        RET
+FPU_FL_BAD:
+        LD      A, ERR_BAD_FMT
+        SCF
+        RET
+
+FPU_FMT_TAB:
+        DEFB    4                       ; 0 long word integer
+        DEFB    4                       ; 1 single precision
+        DEFB    12                      ; 2 extended precision
+        DEFB    0                       ; 3 packed decimal, not supported
+        DEFB    2                       ; 4 word integer
+        DEFB    8                       ; 5 double precision
+        DEFB    1                       ; 6 byte integer
+
+; ============================================================================
+; FPU_OP_RR: one register-to-register operation, through the general path.
+;
+; Entry: DE = a complete opclass 000 command word, for example $1223 for
+;        fmul.x fp4,fp4 or $1A38 for fcmp.x fp6,fp4
+; Exit:  CY=0 on success; CY=1 with A = error code
+;
+; There is no operand traffic: the FPU takes the command and answers null.
+; The destination register's condition codes are updated by every operation
+; that produces a result, so a conditional test has to be made straight after
+; the comparison it belongs to, before any further arithmetic.
+; ============================================================================
+FPU_OP_RR:
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_OP_RR_I
+        JP      FPU_LOCK_PUT_CC
+
+FPU_OP_RR_I:
+        CALL    FPU_SEND_CMD
+        RET     C
+        JP      FPU_WAIT_IDLE
+
+; ============================================================================
+; FPU_SEQ_RR: issue a run of register-to-register command words back to back.
+;
+; This is decision D4's fixed-sequence path. The general path spends most of
+; its time away from the ports: 298 T-states a command word, of which about
+; 50 are the port accesses themselves and the rest is the call and return
+; layers and setting up a bounded poll counter per command. For a run of
+; operations that are known in advance, all of that can be lifted out: the
+; idle test is inlined as four port accesses and two compares, the command
+; goes straight out, and the loop closes with a DJNZ.
+;
+; It stays correct rather than hopeful. Every command is still preceded by a
+; test that the FPU is free, because writing a second command while one is
+; already held is a protocol violation; what changes is that the test is
+; inline instead of a bounded-poll subroutine. Anything other than "idle,
+; nothing expected" drops that one word into the general path, which has the
+; retry budget and the error codes, and then the run continues. So a busy
+; FPU costs the general path's time for that word and nothing is lost.
+;
+; The test reads both bytes of the Response CIR, as the general path does.
+; Reading only the upper byte would save a port access, but whether the FPU
+; expects both bytes of a primitive to be read in an 8-bit interface is the
+; one thing the device model flags as its own assumption, so that shortcut
+; needs the real chip before it goes in.
+;
+; Entry: HL = table of 16-bit command words, most significant byte first
+;        B  = how many words, 1 to 255
+; Exit:  CY=0 and all of them sent; CY=1 with A = error code and HL just
+;        past the word that failed. C and DE are clobbered; C is the spin
+;        budget this routine resets for every word.
+;
+; Every word must be opclass 000. A word that asks for an operand transfer
+; would open a dialog this routine does not service; FPU_LOAD_FPN and
+; FPU_STORE_FPN are for those.
+; ============================================================================
+FPU_SEQ_RR:
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_SEQ_RR_I
+        JR      C, FPU_SQ_UNLOCK
+        CALL    FPU_WAIT_IDLE           ; let the last one finish before
+FPU_SQ_UNLOCK:                          ; the lock goes back
+        JP      FPU_LOCK_PUT_CC
+
+FPU_SEQ_RR_I:
+        LD      C, SEQ_SPIN             ; a fresh budget for every word
+FPU_SQ_POLL:
+IOP_RESP_H_B:
+        IN      A, (FPU_RESP_H)
+        LD      D, A                    ; read both bytes before deciding; D is
+IOP_RESP_L_B:                            ; free until the slow path loads it
+        IN      A, (FPU_RESP_L)         ; complete the 16-bit read
+        LD      E, A                    ; E is free until the slow path
+        LD      A, D
+        BIT     RESP_CA_BIT, A          ; come again: definitely still busy
+        JR      NZ, FPU_SQ_WAIT
+        AND     0FEh                    ; $09 -> $08: IA is not our business
+        CP      008h                    ; the null primitive?
+        JR      NZ, FPU_SQ_SLOW         ; no: a dialog is open, or it faulted
+        BIT     NULL_PF_BIT, E          ; nothing executing, nothing expected?
+        JR      NZ, FPU_SQ_SEND
+
+; Null primitive, come-again clear, but PF clear: the chip has taken the last
+; command and is working on it. Sampled on the board, that is what it answers
+; for the whole of an operation ($0900), so this, and not come-again, is the
+; signal to wait on. Between words it is the normal case, since an FADD holds
+; the chip 2.2 us and the Z180 comes back sooner. Waiting here costs two port
+; reads; unwinding to the general path costs about 334 T-states and a
+; 32768-step poll set-up.
+FPU_SQ_WAIT:
+        DEC     C
+        JR      NZ, FPU_SQ_POLL
+        JR      FPU_SQ_SLOW             ; stuck: let the general path time it
+                                        ; out and report properly
+FPU_SQ_SEND:
+        LD      A, (HL)
+IOP_CMD_H_B:
+        OUT     (FPU_CMD_H), A
+        INC     HL
+        LD      A, (HL)
+IOP_CMD_L_B:
+        OUT     (FPU_CMD_L), A
+        INC     HL
+        DJNZ    FPU_SEQ_RR_I
+        XOR     A                       ; CY=0, A=0
+        RET
+
+; Not idle: take this one word through the general path, then carry on.
+FPU_SQ_SLOW:
+        LD      A, (HL)
+        LD      D, A
+        INC     HL
+        LD      A, (HL)
+        LD      E, A
+        INC     HL
+        PUSH    HL
+        PUSH    BC
+        CALL    FPU_SEND_CMD
+        POP     BC
+        POP     HL
+        RET     C
+        DJNZ    FPU_SEQ_RR_I
+        XOR     A
+        RET
+
+; ============================================================================
+; FPU_FAST_LOAD_I / FPU_FAST_STORE_I: the operand transfer that decision D4's
+; fast path does not cover.
+;
+; FPU_SEQ_RR says so itself: a word that asks for an operand transfer opens a
+; dialog it does not service. So commands had a fast path and transfers did
+; not, and anything driven from C does three transfers per arithmetic
+; operation, two operands in and a result out. Traced on 2026-12-26, the
+; general path spends about 196 Z80 instructions moving four bytes, against
+; 11 T-states for a port access: the time is in FPU_BUILD_RR, FPU_FMT_LEN and
+; the polling loops, not on the bus.
+;
+; These take the command word and the byte count already built, and check the
+; expected primitives inline a byte at a time instead of going through
+; FPU_READ_RESPONSE, FPU_WAIT_XFER and FPU_WAIT_IDLE.
+;
+; Entry: DE = the complete command word, opclass bits included
+;        HL = the operand buffer, little endian as the rest of the driver
+;        C  = the operand length in bytes, matching the command's format
+; Exit:  CY=0 on success; CY=1 with A = error code. B is clobbered.
+;
+; Internal: neither takes the lock, and the caller must hold it.
+;
+; Anything the chip answers that is not the expected primitive is handed to
+; the general path, the same way FPU_SEQ_RR_I falls back to FPU_SEND_CMD. So
+; this is a shortcut through the common case, never a second copy of the
+; protocol, and an exception or a busy chip still gets decoded properly.
+; ============================================================================
+FPU_FAST_LOAD_I:
+IOP_FL_RH0:
+        IN      A, (FPU_RESP_H)         ; idle before we start? Read both
+        LD      B, A                    ; bytes whatever the answer: branching
+IOP_FL_RL0:                             ; away after the high byte alone puts
+        IN      A, (FPU_RESP_L)         ; the next read out of step, and the
+        BIT     NULL_PF_BIT, A          ; chip is still finishing the previous
+        JR      Z, FPU_FL_SLOW          ; command more often than not
+        LD      A, B
+        AND     0FEh
+        CP      008h
+        JR      NZ, FPU_FL_SLOW
+        LD      A, D
+IOP_FL_CH:
+        OUT     (FPU_CMD_H), A
+        LD      A, E
+IOP_FL_CL:
+        OUT     (FPU_CMD_L), A
+        LD      A, C                    ; the primitive the chip now owes us
+        CP      005h
+        LD      B, 015h
+        JR      C, FPU_FL_WAIT
+        LD      B, 016h
+FPU_FL_WAIT:
+IOP_FL_RH1:
+        IN      A, (FPU_RESP_H)
+        LD      D, A                    ; the command is out, so DE is free
+IOP_FL_RL1:
+        IN      A, (FPU_RESP_L)
+        LD      E, A
+        LD      A, D
+        AND     07Fh                    ; mask come-again, as the general path does
+        CP      B
+        JR      NZ, FPU_FL_AFTER
+        LD      A, E
+        CP      C
+        JR      NZ, FPU_FL_BADLEN
+        CALL    FPU_WRITE_OPERAND
+IOP_FL_RH2:
+        IN      A, (FPU_RESP_H)         ; and idle again?
+        LD      B, A
+IOP_FL_RL2:
+        IN      A, (FPU_RESP_L)
+        BIT     NULL_PF_BIT, A
+        JP      Z, FPU_WAIT_IDLE
+        LD      A, B
+        AND     0FEh
+        CP      008h
+        JP      NZ, FPU_WAIT_IDLE       ; no: decode it properly
+        XOR     A                       ; CY=0
+        RET
+
+FPU_FL_BADLEN:
+        LD      A, ERR_BAD_SIZE
+        SCF
+        RET
+
+FPU_FL_SLOW:                            ; not idle on arrival: send it properly
+        PUSH    HL                      ; FPU_SEND_CMD polls for idle and that
+        PUSH    BC                      ; poll counts down BC, but C is still the
+        CALL    FPU_SEND_CMD            ; operand length the code below needs
+        POP     BC
+        POP     HL
+        RET     C
+FPU_FL_AFTER:                           ; command is out, let the general path
+        PUSH    HL                      ; service whatever came back
+        LD      A, C
+        CP      005h
+        LD      A, 015h
+        JR      C, FPU_FL_SL1
+        LD      A, 016h
+FPU_FL_SL1:
+        PUSH    BC
+        CALL    FPU_WAIT_XFER
+        POP     BC
+        POP     HL
+        RET     C
+        CALL    FPU_WRITE_OPERAND
+        JP      FPU_WAIT_IDLE
+
+FPU_FAST_STORE_I:
+IOP_FS_RH0:
+        IN      A, (FPU_RESP_H)         ; idle before we start? Read both
+        LD      B, A                    ; bytes whatever the answer: branching
+IOP_FS_RL0:                             ; away after the high byte alone puts
+        IN      A, (FPU_RESP_L)         ; the next read out of step, and the
+        BIT     NULL_PF_BIT, A          ; chip is still finishing the previous
+        JR      Z, FPU_FS_SLOW          ; command more often than not
+        LD      A, B
+        AND     0FEh
+        CP      008h
+        JR      NZ, FPU_FS_SLOW
+        LD      A, D
+IOP_FS_CH:
+        OUT     (FPU_CMD_H), A
+        LD      A, E
+IOP_FS_CL:
+        OUT     (FPU_CMD_L), A
+        LD      A, C
+        CP      005h
+        LD      B, 031h
+        JR      C, FPU_FS_WAIT
+        LD      B, 032h
+FPU_FS_WAIT:
+IOP_FS_RH1:
+        IN      A, (FPU_RESP_H)
+        LD      D, A                    ; the command is out, so DE is free
+IOP_FS_RL1:
+        IN      A, (FPU_RESP_L)
+        LD      E, A
+        LD      A, D
+        AND     07Fh                    ; mask come-again, as the general path does
+        CP      B
+        JR      NZ, FPU_FS_AFTER
+        LD      A, E
+        CP      C
+        JR      NZ, FPU_FL_BADLEN
+        CALL    FPU_READ_OPERAND
+IOP_FS_RH2:
+        IN      A, (FPU_RESP_H)         ; and idle again?
+        LD      B, A
+IOP_FS_RL2:
+        IN      A, (FPU_RESP_L)
+        BIT     NULL_PF_BIT, A
+        JP      Z, FPU_WAIT_IDLE
+        LD      A, B
+        AND     0FEh
+        CP      008h
+        JP      NZ, FPU_WAIT_IDLE       ; no: decode it properly
+        XOR     A
+        RET
+
+FPU_FS_SLOW:
+        PUSH    HL                      ; FPU_SEND_CMD polls for idle and that
+        PUSH    BC                      ; poll counts down BC, but C is still the
+        CALL    FPU_SEND_CMD            ; operand length the code below needs
+        POP     BC
+        POP     HL
+        RET     C
+FPU_FS_AFTER:
+        PUSH    HL
+        LD      A, C
+        CP      005h
+        LD      A, 031h
+        JR      C, FPU_FS_SL1
+        LD      A, 032h
+FPU_FS_SL1:
+        PUSH    BC
+        CALL    FPU_WAIT_XFER
+        POP     BC
+        POP     HL
+        RET     C
+        CALL    FPU_READ_OPERAND
+        JP      FPU_WAIT_IDLE
+
+; ============================================================================
+; FPU_LOAD_FPN: FMOVE.<fmt> <ea>, FPn - load one FPU register from memory in
+;               any of the supported formats.
+;
+; Entry: A  = source specifier (FMT_LONG, FMT_SINGLE, FMT_EXTENDED,
+;             FMT_WORD, FMT_DOUBLE, FMT_BYTE)
+;        C  = destination register 0-7
+;        HL = pointer to the operand, least significant byte first
+; Exit:  CY=0 on success; CY=1 with A = error code
+;
+; The FPU converts on the way in, so a single, a long word integer and a
+; double all end up as the same 80-bit extended value in the register. That
+; is the cheap way to get integers and single-precision data into a
+; calculation: there is no conversion code on the Z180 side at all.
+; ============================================================================
+FPU_LOAD_FPN:
+        LD      B, A                    ; the format has to move out of A:
+        CALL    FPU_LOCK_GET            ; FPU_LOCK_GET hands back the
+        RET     C                       ; interrupt state there, not what it
+        CALL    FPU_LOAD_FPN_I          ; was given
+        JP      FPU_LOCK_PUT_CC
+
+; Internal entry: B = the format rather than A, for the reason above.
+FPU_LOAD_FPN_I:
+        PUSH    HL                      ; the operand pointer
+        LD      A, B                    ; source specifier
+        CALL    FPU_FMT_LEN
+        JR      C, FPU_LFN_BADFMT
+        PUSH    AF                      ; the length
+        LD      A, OPM_FMOVE
+        CALL    FPU_BUILD_RR            ; DE = (fmt<<10) | (reg<<7) | FMOVE
+        LD      A, D
+        OR      040h                    ; opclass 010, external to register
+        LD      D, A
+        CALL    FPU_SEND_CMD
+        POP     BC                      ; B = length, C = the pushed flags
+        POP     HL                      ; the operand pointer
+        RET     C
+        LD      C, B                    ; C = length
+        CALL    FPU_XFER_MSB_IN
+        PUSH    HL
+        PUSH    BC                      ; FPU_WAIT_XFER counts down in BC
+        CALL    FPU_WAIT_XFER           ; A = expected MSB, C = expected length
+        POP     BC
+        POP     HL
+        RET     C
+        CALL    FPU_WRITE_OPERAND
+        JP      FPU_WAIT_IDLE
+
+FPU_LFN_BADFMT:
+        POP     HL
+        LD      A, ERR_BAD_FMT
+        SCF
+        RET
+
+; ============================================================================
+; FPU_STORE_FPN: FMOVE.<fmt> FPn, <ea> - store one FPU register to memory in
+;                any of the supported formats.
+;
+; Entry: A  = destination format (FMT_*), C = source register 0-7,
+;        HL = pointer to the destination buffer, which must have room for
+;             the format's length
+; Exit:  CY=0 on success; CY=1 with A = error code
+;
+; Rounding and integer conversion happen in the FPU. Storing to a word or
+; byte integer can overflow, which sets the operand error bit in the FPSR;
+; with the FPCR exception enables clear that does not reach the driver, so a
+; caller that cares has to read the FPSR, which this driver does not do yet.
+; ============================================================================
+FPU_STORE_FPN:
+        LD      B, A                    ; see FPU_LOAD_FPN
+        CALL    FPU_LOCK_GET
+        RET     C
+        CALL    FPU_STORE_FPN_I
+        JP      FPU_LOCK_PUT_CC
+
+; Internal entry: B = the format rather than A.
+FPU_STORE_FPN_I:
+        PUSH    HL
+        LD      A, B
+        CALL    FPU_FMT_LEN
+        JR      C, FPU_LFN_BADFMT
+        PUSH    AF
+        LD      A, OPM_FMOVE
+        CALL    FPU_BUILD_RR
+        LD      A, D
+        OR      060h                    ; opclass 011, register to external
+        LD      D, A
+        CALL    FPU_SEND_CMD
+        POP     BC
+        POP     HL
+        RET     C
+        LD      C, B
+        CALL    FPU_XFER_MSB_OUT
+        PUSH    HL
+        PUSH    BC                      ; FPU_WAIT_XFER counts down in BC
+        CALL    FPU_WAIT_XFER
+        POP     BC
+        POP     HL
+        RET     C
+        CALL    FPU_READ_OPERAND
+        JP      FPU_WAIT_IDLE
+
+; ============================================================================
+; FPU_TEST_COND: ask the FPU whether a predicate holds for the condition
+;                codes its last comparison left behind.
+;
+; Entry: A = predicate, PRED_EQ, PRED_OGT and the rest
+; Exit:  CY=0 and A = 1 if the predicate is true, 0 if false, with the zero
+;        flag set when false
+;        CY=1 with A = an error code
+;        HL is clobbered; IX and IY are preserved as everywhere else.
+;
+; The sequence is: write the predicate to the Condition CIR, then read the
+; Response CIR. The FPU answers a null primitive with the answer in TF, bit 0
+; of the low byte (User's Manual 7.2.7). There is no operand traffic and the
+; FPU is left idle.
+;
+; The condition codes come from the last operation that touched them, and on
+; this chip that is every operation that produces a result, not only FCMP and
+; FTST. So the order matters: compare, test, then carry on. Putting other
+; arithmetic between the comparison and the test reads the wrong codes. In
+; the Mandelbrot iteration that means the escape test belongs immediately
+; after the fcmp, not at the end of the thirteen-word run.
+;
+; A predicate from the IEEE nonaware set ($10-$1F) applied to an unordered
+; comparison signals BSUN. With the FPCR exception enables clear, which is
+; what this driver relies on, the FPU sets the bit in the FPSR and answers
+; normally; with them set it would answer a pre-instruction exception
+; instead, which this routine reports as ERR_UNEXP_RESP rather than
+; returning a boolean that means nothing.
+; ============================================================================
+FPU_TEST_COND:
+        LD      L, A                    ; the predicate has to move out of A:
+        CALL    FPU_LOCK_GET            ; FPU_LOCK_GET hands back the
+        RET     C                       ; interrupt state there. HL it leaves
+        CALL    FPU_TEST_COND_I         ; alone, and so does the bounded poll,
+        JP      FPU_LOCK_PUT_CC         ; which works in BC and DE.
+
+; Internal entry: L = the predicate rather than A.
+FPU_TEST_COND_I:
+        CALL    FPU_WAIT_IDLE
+        RET     C
+        XOR     A                       ; the predicate is six bits, so the
+IOP_COND_H:
+        OUT     (FPU_COND_H), A         ; upper byte is always zero
+        LD      A, L
+IOP_COND_L:
+        OUT     (FPU_COND_L), A
+; One read, not a poll. Table 7-3: the answer comes back as a null primitive
+; with PF CLEAR and TF in bit 0, while the idle null is $0802, PF set and TF
+; clear. FPU_WAIT_IDLE loops until PF is set, so it read the answer, rejected
+; it as not ready, polled on, and returned TF from the idle response, which is
+; always 0. That made every condition test answer false. Measured on the board
+; 2026-12-26: writing predicate $04 by hand and reading the Response CIR twice
+; gives $0801 then $0802, so the chip presents the answer and then goes idle;
+; polling loses it. 7.2 says the FPCP delays /DSACK until it has the answer, so
+; a single read is the synchronisation. FPU_IS_NULL rejects a come-again
+; response, CA being bit 7 of the high byte, so a dialog still cannot slip past.
+        CALL    FPU_READ_RESPONSE
+        CALL    FPU_IS_NULL
+        JR      NZ, FPU_TC_UNEXP
+        LD      A, E
+        AND     001h                    ; TF, and this clears carry
+        RET
+FPU_TC_UNEXP:
+        LD      A, ERR_UNEXP_RESP
+        SCF
+        RET
+
+; ============================================================================
+; Step 6: the base port, set at run time rather than fixed when the module is
+; assembled (decision D5, open issue F4).
+;
+; Why it is done by patching the code. Every port access in this driver uses
+; the `IN A,(n)` and `OUT (n),A` forms, whose port is a byte inside the
+; instruction. There are two ways to make that byte follow a variable:
+;
+;   - `IN A,(C)` and `OUT (C),A`, which take the port from C. That costs an
+;     `LD C,n` before every access, six T-states each. The fixed-sequence
+;     path makes four accesses a command word, so it would give up about 24
+;     of its 120 T-states, a fifth of the gain step 5 just measured. It also
+;     needs C free, and C already carries the operand length in
+;     FPU_WRITE_OPERAND and half the retry counter in FPU_WAIT_IDLE.
+;
+;   - Writing the port bytes into the instructions once, at init. Nothing is
+;     given up at run time at all. It needs the module in RAM, which it
+;     already needs for the lock byte above, so nothing is lost there either.
+;
+; The second is what this does. The risk it carries is that the table below
+; has to name every port access: one left out would keep the base it was
+; assembled with, which on the default $40 would look like it worked. So the
+; table is not trusted. `./build.sh sim` runs the whole diagnostic a second
+; time at base $60 with the model moved to match, and anything left pointing
+; at $40 fails there.
+;
+; FPU_BASE is still the value the module assembles with and is still what
+; `docs/fpu-protocol.md` and `docs/io-map.md` describe; it is the default, not a
+; constraint.
+; ============================================================================
+
+; The base the driver is using now. A caller can read it to report where the
+; card is; FPU_SET_BASE is the only thing that writes it.
+FPU_BASE_NOW:
+        DEFB    FPU_BASE
+
+; ============================================================================
+; FPU_SET_BASE: point the driver at a base port.
+;
+; Entry: A = the base, which must be a multiple of $20 because the card
+;        decodes a 32-port window from A7-A5 (decision D11). The eight legal
+;        values are $00, $20, $40, $60, $80, $A0, $C0 and $E0, and which one
+;        the card answers to is set by SW1; see `docs/io-map.md`.
+;        Whether anything else in the machine already uses that window is the
+;        caller's business, not this driver's.
+; Exit:  CY=0 and A = the base now in use.
+;        CY=1 with A = ERR_BAD_BASE if it is not a multiple of $20, or
+;        ERR_BUSY if another context holds the FPU.
+;
+; Call it before FPU_INIT. Calling it between dialogs is safe, since it takes
+; the lock, but it does not move an FPU that is mid-instruction: it moves
+; which ports the driver will use next.
+; ============================================================================
+FPU_SET_BASE:
+        LD      E, A                    ; the base: A does not survive
+        AND     01Fh                    ; FPU_LOCK_GET. The window is 32
+        JR      NZ, FPU_SB_BADBASE      ; ports, so the low five bits are the
+        CALL    FPU_LOCK_GET            ; offset within it and must be clear.
+        RET     C
+        CALL    FPU_SET_BASE_I
+        JP      FPU_LOCK_PUT_CC
+FPU_SB_BADBASE:
+        LD      A, ERR_BAD_BASE
+        SCF
+        RET
+
+; Internal entry: E = the base, already checked.
+FPU_SET_BASE_I:
+        LD      HL, FPU_IO_TAB
+        LD      D, FPU_IO_COUNT
+FPU_SB_LOOP:
+        LD      C, (HL)                 ; where the port byte lives
+        INC     HL
+        LD      B, (HL)
+        INC     HL
+        LD      A, (HL)                 ; its offset within the window
+        INC     HL
+        ADD     A, E
+        LD      (BC), A
+        DEC     D
+        JR      NZ, FPU_SB_LOOP
+        LD      A, E
+        LD      (FPU_BASE_NOW), A
+        OR      A                       ; clear carry
+        RET
+
+; ============================================================================
+; Every port access in the module, as the address of the byte holding its
+; port and the offset that byte should carry. Adding an `IN` or an `OUT`
+; anywhere in this file means adding it here, and the base $60 run in
+; `./build.sh sim` is what catches it if it is forgotten.
+; ============================================================================
+FPU_IO_TAB:
+        DEFW    IOP_RESP_H_A + 1
+        DEFB    000h    ; Response CIR MSB
+        DEFW    IOP_RESP_L_A + 1
+        DEFB    001h    ; Response CIR LSB
+        DEFW    IOP_CTRL_H + 1
+        DEFB    002h    ; Control CIR MSB
+        DEFW    IOP_CTRL_L + 1
+        DEFB    003h    ; Control CIR LSB
+        DEFW    IOP_CMD_H_A + 1
+        DEFB    00Ah    ; Command CIR MSB
+        DEFW    IOP_CMD_L_A + 1
+        DEFB    00Bh    ; Command CIR LSB
+        DEFW    IOP_OPW_0 + 1 
+        DEFB    010h    ; Operand CIR byte 0
+        DEFW    IOP_OPW_1 + 1 
+        DEFB    011h    ; Operand CIR byte 1
+        DEFW    IOP_OPW_2 + 1 
+        DEFB    012h    ; Operand CIR byte 2
+        DEFW    IOP_OPW_3 + 1 
+        DEFB    013h    ; Operand CIR byte 3
+        DEFW    IOP_OPR_0 + 1 
+        DEFB    010h    ; Operand CIR byte 0
+        DEFW    IOP_OPR_1 + 1 
+        DEFB    011h    ; Operand CIR byte 1
+        DEFW    IOP_OPR_2 + 1 
+        DEFB    012h    ; Operand CIR byte 2
+        DEFW    IOP_OPR_3 + 1 
+        DEFB    013h    ; Operand CIR byte 3
+        DEFW    IOP_RESP_H_B + 1
+        DEFB    000h    ; Response CIR MSB
+        DEFW    IOP_RESP_L_B + 1
+        DEFB    001h    ; Response CIR LSB
+        DEFW    IOP_CMD_H_B + 1
+        DEFB    00Ah    ; Command CIR MSB
+        DEFW    IOP_CMD_L_B + 1
+        DEFB    00Bh    ; Command CIR LSB
+        DEFW    IOP_COND_H + 1
+        DEFB    00Eh    ; Condition CIR MSB
+        DEFW    IOP_COND_L + 1
+        DEFB    00Fh    ; Condition CIR LSB
+        DEFW    IOP_SAVE_H + 1
+        DEFB    004h    ; Save CIR MSB
+        DEFW    IOP_SAVE_L + 1
+        DEFB    005h    ; Save CIR LSB
+        DEFW    IOP_REST_WH + 1
+        DEFB    006h    ; Restore CIR MSB, written
+        DEFW    IOP_REST_WL + 1
+        DEFB    007h    ; Restore CIR LSB, written
+        DEFW    IOP_REST_RH + 1
+        DEFB    006h    ; Restore CIR MSB, read back
+        DEFW    IOP_REST_RL + 1
+        DEFB    007h    ; Restore CIR LSB, read back
+        DEFW    IOP_FRM_R0 + 1
+        DEFB    010h    ; state frame in
+        DEFW    IOP_FRM_R1 + 1
+        DEFB    011h
+        DEFW    IOP_FRM_R2 + 1
+        DEFB    012h
+        DEFW    IOP_FRM_R3 + 1
+        DEFB    013h
+        DEFW    IOP_FRM_W0 + 1
+        DEFB    010h    ; state frame out
+        DEFW    IOP_FRM_W1 + 1
+        DEFB    011h
+        DEFW    IOP_FRM_W2 + 1
+        DEFB    012h
+        DEFW    IOP_FRM_W3 + 1
+        DEFB    013h
+        DEFW    IOP_FL_RH0 + 1
+        DEFB    000h    ; Response CIR MSB
+        DEFW    IOP_FL_RL0 + 1
+        DEFB    001h    ; Response CIR LSB
+        DEFW    IOP_FL_CH + 1
+        DEFB    00Ah    ; Command CIR MSB
+        DEFW    IOP_FL_CL + 1
+        DEFB    00Bh    ; Command CIR LSB
+        DEFW    IOP_FL_RH1 + 1
+        DEFB    000h    ; Response CIR MSB
+        DEFW    IOP_FL_RL1 + 1
+        DEFB    001h    ; Response CIR LSB
+        DEFW    IOP_FL_RH2 + 1
+        DEFB    000h    ; Response CIR MSB
+        DEFW    IOP_FL_RL2 + 1
+        DEFB    001h    ; Response CIR LSB
+        DEFW    IOP_FS_RH0 + 1
+        DEFB    000h    ; Response CIR MSB
+        DEFW    IOP_FS_RL0 + 1
+        DEFB    001h    ; Response CIR LSB
+        DEFW    IOP_FS_CH + 1
+        DEFB    00Ah    ; Command CIR MSB
+        DEFW    IOP_FS_CL + 1
+        DEFB    00Bh    ; Command CIR LSB
+        DEFW    IOP_FS_RH1 + 1
+        DEFB    000h    ; Response CIR MSB
+        DEFW    IOP_FS_RL1 + 1
+        DEFB    001h    ; Response CIR LSB
+        DEFW    IOP_FS_RH2 + 1
+        DEFB    000h    ; Response CIR MSB
+        DEFW    IOP_FS_RL2 + 1
+        DEFB    001h    ; Response CIR LSB
+FPU_IO_TAB_END:
+FPU_IO_COUNT    EQU     (FPU_IO_TAB_END - FPU_IO_TAB) / 3

@@ -1,0 +1,152 @@
+(kicad_sch
+	(version 20260306)
+	(generator "eeschema")
+	(generator_version "10.0")
+	(uuid "e1420256-7f92-4eb0-8873-485c0f927992")
+	(paper "A4")
+	(lib_symbols)
+	(sheet
+		(at 19.05 19.05)
+		(size 78.105 42.545)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(stroke
+			(width 0.1524)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "72b13e01-b035-44dd-9ff2-b9b980a99857")
+		(property "Sheetname" "RCBus Header"
+			(at 19.05 18.3384 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(property "Sheetfile" "rcbus_hdr.kicad_sch"
+			(at 19.05 62.1796 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(instances
+			(project "rcbus-fpu"
+				(path "/e1420256-7f92-4eb0-8873-485c0f927992"
+					(page "2")
+				)
+			)
+		)
+	)
+	(sheet
+		(at 120.015 24.765)
+		(size 74.295 41.275)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(stroke
+			(width 0.1524)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "9b230bc2-b72f-4508-98f1-0dccb07bfaa0")
+		(property "Sheetname" "Bus Logic"
+			(at 120.015 24.0534 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(property "Sheetfile" "bus_logic.kicad_sch"
+			(at 120.015 66.6246 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(instances
+			(project "rcbus-fpu"
+				(path "/e1420256-7f92-4eb0-8873-485c0f927992"
+					(page "4")
+				)
+			)
+		)
+	)
+	(sheet
+		(at 17.78 72.39)
+		(size 99.695 50.165)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(stroke
+			(width 0.1524)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "dd07faf1-ed30-4910-883a-12502c3dd62a")
+		(property "Sheetname" "MC68882 FPU"
+			(at 17.78 71.6784 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(property "Sheetfile" "mc68882.kicad_sch"
+			(at 17.78 123.1396 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(instances
+			(project "rcbus-fpu"
+				(path "/e1420256-7f92-4eb0-8873-485c0f927992"
+					(page "3")
+				)
+			)
+		)
+	)
+	(sheet_instances
+		(path "/"
+			(page "1")
+		)
+	)
+	(embedded_fonts no)
+)

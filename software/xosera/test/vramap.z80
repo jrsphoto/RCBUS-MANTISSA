@@ -1,0 +1,287 @@
+; vramap.z80 - what is the console using in the card's memory?
+;
+; Every demo so far draws from word 0 of the card's memory upwards, because
+; that is what XO_MODE_SET picks. The console's text sits there too, so a
+; demo overwrites it and the console comes back showing its own text memory
+; full of picture: character code from one pixel, colour from the next,
+; which looks like evenly spaced bars.
+;
+; Before moving the demos' picture somewhere else, this asks the card where
+; the console actually keeps things, so the new home is chosen from what is
+; there rather than from a guess. It reads and prints; it writes nothing.
+;
+; Build: ./build.sh map
+
+        ORG     00100h
+
+BDOS    EQU     0005h
+
+        JP      START
+
+        INCLUDE "xosera.z80"
+
+START:
+        ; No stack of its own. A first version set SP to 64 bytes of its own
+        ; and wedged the machine: the library's calls and BDOS together nest
+        ; deeper than that, so the stack ran down into this program's own
+        ; code, and the machine went on printing but stopped answering the
+        ; keyboard, because serial receive is driven by an interrupt that
+        ; was never switched back on. blitprobe.z80 uses the stack CP/M
+        ; hands it and is fine; so does this now.
+        LD      DE, MSG_HELLO
+        CALL    PRSTR
+        CALL    XO_INIT
+        JP      C, NO_CARD
+
+        LD      A, XM_FEATURE
+        CALL    XO_REG_RD
+        LD      DE, MSG_FEAT
+        CALL    PRSTR
+        CALL    PRREG
+
+        LD      HL, XR_VID_CTRL
+        LD      DE, MSG_VID
+        CALL    PRXR
+        LD      HL, XR_PA_GFX_CTRL
+        LD      DE, MSG_AGFX
+        CALL    PRXR
+        LD      HL, XR_PA_TILE_CTRL
+        LD      DE, MSG_ATILE
+        CALL    PRXR
+        LD      HL, XR_PA_DISP_ADDR
+        LD      DE, MSG_ADISP
+        CALL    PRXR
+        LD      HL, XR_PA_LINE_LEN
+        LD      DE, MSG_ALLEN
+        CALL    PRXR
+        LD      HL, XR_PB_GFX_CTRL
+        LD      DE, MSG_BGFX
+        CALL    PRXR
+        LD      HL, XR_PB_TILE_CTRL
+        LD      DE, MSG_BTILE
+        CALL    PRXR
+        LD      HL, XR_PB_DISP_ADDR
+        LD      DE, MSG_BDISP
+        CALL    PRXR
+        LD      HL, XR_PB_LINE_LEN
+        LD      DE, MSG_BLLEN
+        CALL    PRXR
+
+        ; The console's text, word by word, from where it says it starts.
+        ; Sixteen words is enough to see the top line of the screen and to
+        ; tell text from picture at a glance.
+        LD      DE, MSG_FIRST
+        CALL    PRSTR
+        LD      HL, XR_PA_DISP_ADDR
+        CALL    XO_XR_RD
+        EX      DE, HL                  ; HL = where the console's text starts
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        LD      B, 16
+VM_1:
+        PUSH    BC
+        CALL    XO_VRAM_RD              ; DE = the next word
+        LD      A, D
+        CALL    PRHEX
+        LD      A, E
+        CALL    PRHEX
+        LD      A, ' '
+        CALL    PRCHR
+        POP     BC
+        DJNZ    VM_1
+        LD      DE, MSG_NL
+        CALL    PRSTR
+
+        ; Four entries of palette A, which the last demo's teardown wrote.
+        ; If XR memory reads back but XR registers do not, that tells the
+        ; two apart.
+        LD      DE, MSG_PAL
+        CALL    PRSTR
+        LD      HL, XR_COLOR_A_ADDR
+        LD      B, 4
+VM_2:
+        PUSH    BC
+        PUSH    HL
+        CALL    XO_XR_RD
+        LD      A, D
+        CALL    PRHEX
+        LD      A, E
+        CALL    PRHEX
+        LD      A, ' '
+        CALL    PRCHR
+        POP     HL
+        INC     HL
+        POP     BC
+        DJNZ    VM_2
+        LD      DE, MSG_NL
+        CALL    PRSTR
+
+        ; Write a known value to a harmless register and read it back, once
+        ; the way the library does it and once after a wait. That separates
+        ; "this register cannot be read" from "the read needs settling time
+        ; the driver does not give it".
+        LD      DE, MSG_RB
+        CALL    PRSTR
+        LD      HL, XR_PA_H_SCROLL
+        LD      DE, 00007h
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_H_SCROLL
+        CALL    XO_XR_RD
+        CALL    PRREG
+
+        LD      DE, MSG_RBW
+        CALL    PRSTR
+        LD      A, (XO_BASE_NOW)        ; the ports, wherever J4 put the card
+        ADD     A, 006h
+        LD      C, A                    ; C = RD_XADDR high
+        LD      A, XR_PA_H_SCROLL >> 8
+        OUT     (C), A
+        INC     C
+        LD      A, XR_PA_H_SCROLL & 0FFh
+        OUT     (C), A
+        LD      B, 200                  ; wait before taking the data
+VM_3:
+        NOP
+        DJNZ    VM_3
+        LD      A, (XO_BASE_NOW)
+        ADD     A, 00Ah
+        LD      C, A                    ; C = XDATA high
+        IN      A, (C)
+        LD      D, A
+        INC     C
+        IN      A, (C)
+        LD      E, A
+        CALL    PRREG
+
+        LD      HL, XR_PA_H_SCROLL      ; put it back
+        LD      DE, 0
+        CALL    XO_XR_WR
+
+        ; A map of the whole of the card's memory: for each 2048-word block,
+        ; how many of its words are not zero. Run on a freshly booted machine
+        ; this shows where the console keeps its text and its letter shapes,
+        ; which is what a demo has to stay off. Measured beats decoded: the
+        ; registers say where these should be, this says where they are.
+        LD      DE, MSG_MAP
+        CALL    PRSTR
+        LD      HL, 0                   ; read straight up through memory
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        LD      C, 32                   ; 32 blocks of 2048 words
+VM_BLK:
+        LD      IX, 0                   ; non-zero words in this block
+        LD      B, 0                    ; 256 at a time, eight times
+        LD      A, 8
+        LD      (VM_8), A
+VM_WRD:
+        CALL    XO_VRAM_RD
+        LD      A, D
+        OR      E
+        JR      Z, VM_NEXT
+        INC     IX
+VM_NEXT:
+        DJNZ    VM_WRD
+        LD      A, (VM_8)
+        DEC     A
+        LD      (VM_8), A
+        JR      NZ, VM_WRD
+        PUSH    BC                      ; print this block's count
+        PUSH    IX
+        POP     DE
+        LD      A, D
+        CALL    PRHEX
+        LD      A, E
+        CALL    PRHEX
+        LD      A, ' '
+        CALL    PRCHR
+        POP     BC
+        LD      A, C                    ; eight counts to a line
+        AND     007h
+        JR      NZ, VM_NOEOL
+        PUSH    BC
+        LD      DE, MSG_NL
+        CALL    PRSTR
+        LD      DE, MSG_IND
+        CALL    PRSTR
+        POP     BC
+VM_NOEOL:
+        DEC     C
+        JR      NZ, VM_BLK
+        LD      DE, MSG_NL
+        CALL    PRSTR
+        RET
+
+VM_8:   DEFB 0
+
+NO_CARD:
+        LD      DE, MSG_NOVID
+        CALL    PRSTR
+        RET
+
+; PRXR - print the label at DE, then the XR register at HL.
+PRXR:
+        PUSH    HL
+        CALL    PRSTR
+        POP     HL
+        CALL    XO_XR_RD
+; PRREG - print DE as four hex digits and a newline.
+PRREG:
+        LD      A, D
+        CALL    PRHEX
+        LD      A, E
+        CALL    PRHEX
+        LD      DE, MSG_NL
+; Console output through function 6, which does no keyboard polling.
+PRSTR:
+        LD      A, (DE)
+        CP      '$'
+        RET     Z
+        PUSH    DE
+        LD      E, A
+        LD      C, 6
+        CALL    BDOS
+        POP     DE
+        INC     DE
+        JR      PRSTR
+
+PRHEX:
+        PUSH    AF
+        RRCA
+        RRCA
+        RRCA
+        RRCA
+        CALL    PRNIB
+        POP     AF
+PRNIB:
+        AND     00Fh
+        ADD     A, 030h
+        CP      03Ah
+        JR      C, PRCHR
+        ADD     A, 7
+PRCHR:
+        PUSH    DE
+        LD      E, A
+        LD      C, 6
+        CALL    BDOS
+        POP     DE
+        RET
+
+MSG_HELLO:  DEFB 13,10,"What the console uses in the card's memory.",13,10,"$"
+MSG_NOVID:  DEFB "No Xosera card found.",13,10,"$"
+MSG_NL:     DEFB 13,10,"$"
+MSG_FEAT:   DEFB "XM_FEATURE    ","$"
+MSG_VID:    DEFB "VID_CTRL      ","$"
+MSG_AGFX:   DEFB "PA_GFX_CTRL   ","$"
+MSG_ATILE:  DEFB "PA_TILE_CTRL  ","$"
+MSG_ADISP:  DEFB "PA_DISP_ADDR  ","$"
+MSG_ALLEN:  DEFB "PA_LINE_LEN   ","$"
+MSG_BGFX:   DEFB "PB_GFX_CTRL   ","$"
+MSG_BTILE:  DEFB "PB_TILE_CTRL  ","$"
+MSG_BDISP:  DEFB "PB_DISP_ADDR  ","$"
+MSG_BLLEN:  DEFB "PB_LINE_LEN   ","$"
+MSG_FIRST:  DEFB "first 16 words of the console's text:",13,10,"  $"
+MSG_PAL:    DEFB "first 4 palette A entries:",13,10,"  $"
+MSG_RB:     DEFB "wrote 0007 to PA_H_SCROLL, reads back  $"
+MSG_RBW:    DEFB "  the same read after a wait          $"
+MSG_MAP:    DEFB "non-zero words in each 2048-word block, from word 0 up:",13,10,"  $"
+MSG_IND:    DEFB "  $"

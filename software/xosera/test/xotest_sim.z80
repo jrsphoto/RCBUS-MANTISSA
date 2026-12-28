@@ -1,0 +1,38 @@
+; ============================================================================
+; xotest_sim.z80 - run xotest under z88dk-ticks, with no CP/M underneath
+; ============================================================================
+; xotest reports its verdict in registers, which a RAM dump cannot show, so
+; this harness gives it a stack, calls it, and writes the result bytes into
+; RAM where ticks' -output dump can be read.
+;
+; Build and run: ../build.sh sim
+;
+; Without the private ticks carrying the Xosera model, reads from the card's
+; ports return whatever ticks gives an unmapped port and XO_INIT reports
+; A = 2 with E = XO_ERR_ABSENT. That is the right answer there: it means the
+; whole path ran and the library correctly decided no card was present.
+; ============================================================================
+
+        INCLUDE "xotest.z80"
+
+SIM_START:
+        DI
+        LD      SP, 0FF00h
+        CALL    XO_TEST_START
+        LD      (RES_A), A
+        LD      A, E
+        LD      (RES_E), A
+        LD      A, D
+        LD      (RES_D), A
+        LD      A, B
+        LD      (RES_B), A
+        LD      A, C
+        LD      (RES_C), A
+SIM_END:
+        HALT
+
+RES_A:  DEFS    1               ; 0 pass, 1 base, 2 init, 3 call, 4 mismatch
+RES_E:  DEFS    1               ; error code, or the low byte that came back
+RES_D:  DEFS    1               ; the high byte that came back (A = 4 only)
+RES_B:  DEFS    1               ; the high byte wanted         (A = 4 only)
+RES_C:  DEFS    1               ; the low byte wanted          (A = 4 only)

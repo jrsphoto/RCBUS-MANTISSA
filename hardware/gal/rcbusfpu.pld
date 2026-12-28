@@ -1,0 +1,51 @@
+GAL22V10
+RCBUSFPU
+
+CLK     NIORQ  NM1    NRD    NWR    A7     A6     A5     SW7    SW6    SW5    GND
+NDSACK0 NRESET SPARE1 SPARE2 SENSE  NWAIT  RW     S3     S2     NCS    NDS    VCC
+
+/NCS.R = /NIORQ * NM1 * A7 * SW7 * A6 * SW6 * A5 * SW5 + /NIORQ * NM1 * A7 * SW7 * A6 * SW6 * /A5 * /SW5 + /NIORQ * NM1 * A7 * SW7 * /A6 * /SW6 * A5 * SW5 + /NIORQ * NM1 * A7 * SW7 * /A6 * /SW6 * /A5 * /SW5 + /NIORQ * NM1 * /A7 * /SW7 * A6 * SW6 * A5 * SW5 + /NIORQ * NM1 * /A7 * /SW7 * A6 * SW6 * /A5 * /SW5 + /NIORQ * NM1 * /A7 * /SW7 * /A6 * /SW6 * A5 * SW5 + /NIORQ * NM1 * /A7 * /SW7 * /A6 * /SW6 * /A5 * /SW5
+
+S2.R = NCS * /NIORQ * /NRD + NCS * /NIORQ * /NWR
+
+S3.R = S2 * /NIORQ * /NRD + S2 * /NIORQ * /NWR
+
+/NDS = S3 * /NRD + S3 * /NWR
+
+RW = /NRD + RW * NWR
+
+NWAIT.T = GND
+NWAIT.E = NCS * /NIORQ * NDSACK0 * /SENSE
+
+AR = /NRESET
+SP = GND
+
+DESCRIPTION
+
+MC68882 FPU card for RCBus (Z180), glue logic rev C.
+Pin 1 CLK is the RCBus CLOCK (Z180 PHI). NCS (FPU /CS) is set on the first
+clock edge of an FPU I/O cycle and cleared on the first edge after it ends.
+S2 and S3 delay the FPU data strobe NDS (also FPU /AS) by two more edges;
+NDS ends as soon as /RD or /WR ends. RW is latched: high after a read strobe
+starts, low after a write strobe starts. NWAIT is open drain: pulled low from
+chip select until the FPU asserts /DSACK0. SW5-SW7 are the address switches
+(ON = 0). /RESET clears the flip-flops. SPARE1-2 are unused.
+
+**Why S2 and NWAIT.E say NCS and not /NCS.** NCS is declared `/NCS.R`, so the
+register behind the pin already holds the complement of the pin. Writing
+`/NCS` in another equation complements it a second time, and the term then
+means "not selected". Measured on the board 2026-12-26: with that form, S2 set
+on an I/O write to a different card while /FPU_CS stayed high for the whole
+capture, and never set on a write to this card. Reads survived it only because
+the Z180 asserts /RD before chip select and /WR about 5 ns after, so a read
+gets one clock edge with the strobe low and CS not yet asserted and a write
+never does. Do not "correct" these two back to /NCS.
+
+SENSE (pin 17) is the FPU's SENSE pin (U1 pin 4), which the die ties to its
+own ground, with a 10k pull-up (User's Manual figure 9-2). Low means an FPU
+is in the socket. NWAIT is only ever driven when SENSE is low, so with an
+empty socket the card never holds /WAIT and the Z180 completes the cycle
+instead of stopping dead. This does not cover an FPU that is fitted but not
+answering: the FPU withholds /DSACK0 deliberately as flow control, with no
+stated time limit on operand CIR transfers (User's Manual 10.5), so a timeout
+here would fire during normal transfers. Remove the JP2 shunt for that case.

@@ -1,0 +1,16 @@
+Reference,Value,Footprint,QUANTITY,Description
+C1-C7,100nf,Capacitor_THT:C_Disc_D3.0mm_W1.6mm_P2.50mm,7,"Unpolarized capacitor, small symbol"
+C11,10uF,Capacitor_THT:CP_Radial_D7.5mm_P2.50mm,1,"capacitor, small US symbol"
+J2,TEST,Connector_PinHeader_2.54mm:PinHeader_2x05_P2.54mm_Horizontal,1,"Generic connector, double row, 02x05, odd/even pin numbering scheme (row 1 odd numbers, row 2 even numbers), script generated (kicad-library-utils/schlib/autogen/connector/)"
+J3,GALSPARE,Connector_PinHeader_2.54mm:PinHeader_2x04_P2.54mm_Horizontal,1,"Generic connector, double row, 02x04, odd/even pin numbering scheme (row 1 odd numbers, row 2 even numbers), script generated (kicad-library-utils/schlib/autogen/connector/)"
+J15,RCBus_80PIN,rcbus-fpu:RCBus_80p_Medium,1,
+JP1,CLK_SRC,Connector_PinHeader_2.54mm:PinHeader_2x03_P2.54mm_Horizontal,1,"Generic connector, double row, 02x03, odd/even pin numbering scheme (row 1 odd numbers, row 2 even numbers), script generated (kicad-library-utils/schlib/autogen/connector/)"
+JP2,WAIT_DISABLE,Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Horizontal,1,"Generic connector, single row, 01x02, script generated (kicad-library-utils/schlib/autogen/connector/)"
+R1,20,Resistor_THT:R_Axial_DIN0204_L3.6mm_D1.6mm_P5.08mm_Horizontal,1,Resistor
+"RN1,RN2",10K,Resistor_THT:R_Array_SIP5,2,"4 resistor network, star topology, bussed resistors, small symbol"
+SW1,AddSel,Button_Switch_THT:SW_DIP_SPSTx03_Piano_10.8x9.18mm_W7.62mm_P2.54mm,1,"3x DIP Switch, Single Pole Single Throw (SPST) switch, small symbol"
+TP1,GAL_S3,TestPoint:TestPoint_THTPad_D1.5mm_Drill0.7mm,1,test point
+TP2,GAL_S2,TestPoint:TestPoint_THTPad_D1.5mm_Drill0.7mm,1,test point
+U1,MC68882FN25A,rcbus-fpu:MC68882_PLCC-68_THT-Socket,1,
+U2,ATF22V10C,Package_DIP:DIP-24_W7.62mm_Socket,1,"Atmel/Microchip ATF22V10C programmable logic (GAL22V10 compatible), 300-mil DIP-24. Pin names are pin numbers: I = input only, IO = input/output macrocell"
+Y1,25Mhz,Oscillator:Oscillator_DIP-8,1,"Crystal Clock Oscillator, DIP8-style metal package"

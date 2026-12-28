@@ -1,0 +1,196 @@
+; Known-answer test for the MC68882 float backend. Calls the l_f32_* bindings
+; exactly as sccz80 generates them: left operand pushed, right in DEHL.
+; FAILS ends up zero if every case matched.
+        ORG     0100h
+
+T_START:
+        CALL    _fpu_start
+        LD      A, L
+        LD      (STARTRC), A
+        OR      A
+        JP      NZ, T_END
+
+        XOR     A
+        LD      (FAILS), A
+        LD      (FAILS + 1), A
+
+; --- 1.5 + 2.25 = 3.75
+        LD      HL, (F1P5 + 2)
+        PUSH    HL
+        LD      HL, (F1P5 + 0)
+        PUSH    HL
+        LD      HL, (F2P25 + 0)
+        LD      DE, (F2P25 + 2)
+        CALL    l_f32_add
+        LD      BC, 001h
+        LD      IX, E3P75
+        CALL    CHECK4
+
+; --- 1.5 - 2.25 = -0.75
+        LD      HL, (F1P5 + 2)
+        PUSH    HL
+        LD      HL, (F1P5 + 0)
+        PUSH    HL
+        LD      HL, (F2P25 + 0)
+        LD      DE, (F2P25 + 2)
+        CALL    l_f32_sub
+        LD      BC, 002h
+        LD      IX, EM0P75
+        CALL    CHECK4
+
+; --- 1.5 * 2.25 = 3.375
+        LD      HL, (F1P5 + 2)
+        PUSH    HL
+        LD      HL, (F1P5 + 0)
+        PUSH    HL
+        LD      HL, (F2P25 + 0)
+        LD      DE, (F2P25 + 2)
+        CALL    l_f32_mul
+        LD      BC, 004h
+        LD      IX, E3P375
+        CALL    CHECK4
+
+; --- 2.25 / 1.5 = 1.5
+        LD      HL, (F2P25 + 2)
+        PUSH    HL
+        LD      HL, (F2P25 + 0)
+        PUSH    HL
+        LD      HL, (F1P5 + 0)
+        LD      DE, (F1P5 + 2)
+        CALL    l_f32_div
+        LD      BC, 008h
+        LD      IX, F1P5
+        CALL    CHECK4
+
+; --- 1.5 < 2.25 is true
+        LD      HL, (F1P5 + 2)
+        PUSH    HL
+        LD      HL, (F1P5 + 0)
+        PUSH    HL
+        LD      HL, (F2P25 + 0)
+        LD      DE, (F2P25 + 2)
+        CALL    l_f32_lt
+        LD      BC, 010h
+        LD      DE, 1
+        CALL    CHECKHL
+
+; --- 1.5 > 2.25 is false
+        LD      HL, (F1P5 + 2)
+        PUSH    HL
+        LD      HL, (F1P5 + 0)
+        PUSH    HL
+        LD      HL, (F2P25 + 0)
+        LD      DE, (F2P25 + 2)
+        CALL    l_f32_gt
+        LD      BC, 020h
+        LD      DE, 0
+        CALL    CHECKHL
+
+; --- (float)7 = 7.0
+        LD      HL, 7
+        CALL    l_f32_sint2f
+        LD      BC, 040h
+        LD      IX, E7P0
+        CALL    CHECK4
+
+; --- (int)3.375 = 3
+        LD      HL, (E3P375 + 0)
+        LD      DE, (E3P375 + 2)
+        CALL    l_f32_f2sint
+        LD      BC, 080h
+        LD      DE, 3
+        CALL    CHECKHL
+
+; --- sqrt(2.25) = 1.5
+        LD      HL, (F2P25 + 0)
+        LD      DE, (F2P25 + 2)
+        CALL    sqrt_fastcall
+        LD      BC, 00100h
+        LD      IX, F1P5
+        CALL    CHECK4
+
+; --- fabs(-0.75) = 0.75
+        LD      HL, (EM0P75 + 0)
+        LD      DE, (EM0P75 + 2)
+        CALL    fabs_fastcall
+        LD      BC, 00200h
+        LD      IX, E0P75
+        CALL    CHECK4
+
+; --- log(1.0) = 0.0
+        LD      HL, (E1P0 + 0)
+        LD      DE, (E1P0 + 2)
+        CALL    log_fastcall
+        LD      BC, 00400h
+        LD      IX, EZERO
+        CALL    CHECK4
+
+; --- exp(0.0) = 1.0, reached through the stack-calling form
+        LD      HL, (EZERO + 2)
+        PUSH    HL
+        LD      HL, (EZERO + 0)
+        PUSH    HL
+        CALL    exp
+        LD      BC, 00800h
+        LD      IX, E1P0
+        CALL    CHECK4
+
+T_END:
+        HALT
+
+; DEHL against the four bytes at (IX); BC = the bit to set on a mismatch.
+CHECK4:
+        LD      (GOT + 0), HL
+        LD      (GOT + 2), DE
+        LD      HL, GOT
+        LD      B, 4
+C4_LOOP:
+        LD      A, (HL)
+        CP      (IX + 0)
+        JR      NZ, C4_BAD
+        INC     HL
+        INC     IX
+        DJNZ    C4_LOOP
+        RET
+C4_BAD:
+        LD      A, (FAILS)
+        OR      C
+        LD      (FAILS), A
+        LD      A, (FAILS + 1)
+        OR      B
+        LD      (FAILS + 1), A
+        RET
+
+; HL against DE; BC = the bit to set on a mismatch.
+CHECKHL:
+        LD      A, H
+        CP      D
+        JR      NZ, CH_BAD
+        LD      A, L
+        CP      E
+        RET     Z
+CH_BAD:
+        LD      A, (FAILS)
+        OR      C
+        LD      (FAILS), A
+        LD      A, (FAILS + 1)
+        OR      B
+        LD      (FAILS + 1), A
+        RET
+
+        INCLUDE "mc68882_f32.asm"
+
+; IEEE single precision, little endian
+F1P5:    DEFB   000h, 000h, 0C0h, 03Fh  ; 1.5
+F2P25:   DEFB   000h, 000h, 010h, 040h  ; 2.25
+E3P75:   DEFB   000h, 000h, 070h, 040h  ; 3.75
+EM0P75:  DEFB   000h, 000h, 040h, 0BFh  ; -0.75
+E3P375:  DEFB   000h, 000h, 058h, 040h  ; 3.375
+E7P0:    DEFB   000h, 000h, 0E0h, 040h  ; 7.0
+E0P75:   DEFB   000h, 000h, 040h, 03Fh  ; 0.75
+E1P0:    DEFB   000h, 000h, 080h, 03Fh  ; 1.0
+EZERO:   DEFB   000h, 000h, 000h, 000h  ; 0.0
+GOT:     DEFS   4
+FAILS:   DEFB   0FFh
+FAILS_HI: DEFB  0FFh
+STARTRC: DEFB   0FFh

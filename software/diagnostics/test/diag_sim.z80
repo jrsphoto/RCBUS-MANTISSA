@@ -1,0 +1,38 @@
+; ============================================================================
+; diag_sim.z80 - run fpu_diag under z88dk-ticks, with no CP/M underneath
+; ============================================================================
+; fpu_diag reports its verdict in registers, which a RAM dump cannot show,
+; so this harness gives it a stack, calls it, and writes the four result
+; bytes into RAM where ticks' -output dump can be read.
+;
+; Build and run: ../build.sh sim
+;
+; The include brings fpu_diag's ORG 0100h with it, and z80asm allows one
+; ORG per module, so this harness has none and lands after the diagnostic.
+;
+; There is no MC68882 model in ticks, so reads from the CIR ports return
+; whatever ticks gives an unmapped port. A = 1 with E = ERR_NO_DEVICE is
+; the right answer here: it means the whole path ran and the driver
+; correctly decided no FPU was present.
+; ============================================================================
+
+        INCLUDE "../fpu_diag.z80"
+
+SIM_START:
+        DI
+        LD      SP, 0FF00h
+        CALL    DIAG_START
+        LD      (RES_A), A
+        LD      A, E
+        LD      (RES_E), A
+        LD      A, B
+        LD      (RES_B), A
+        LD      A, C
+        LD      (RES_C), A
+SIM_END:
+        HALT
+
+RES_A:  DEFS    1               ; 0 pass, 1 init, 2 load, 3 store, 4 mismatch
+RES_E:  DEFS    1               ; error code, or mismatch byte index
+RES_B:  DEFS    1               ; actual byte   (only when A = 4)
+RES_C:  DEFS    1               ; expected byte (only when A = 4)

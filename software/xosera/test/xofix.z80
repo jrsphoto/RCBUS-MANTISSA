@@ -1,0 +1,78 @@
+; ============================================================================
+; xofix.z80 - undo what xoshow left behind.
+;
+; xoshow saved and restored playfield A's registers but only one of playfield
+; B's, so its display address stayed pointing at the tilemap xoshow wrote and
+; the overlay text stayed on screen. It also overwrote palette A without
+; saving it.
+;
+; This blanks playfield B, points it back at VRAM 0, and reloads palette A
+; with the values the card powers up with, taken from the bitstream's own
+; rtl/default_colorsA.mem. xoshow has since been fixed to save and restore
+; everything it touches; this exists for a machine that already ran the old
+; one, and it is harmless to run at any time.
+;
+; It also puts the console's own screen back. Every demo used to draw from
+; word 0 of the card's memory, which is where RomWBW's Xosera driver keeps
+; the text map, so a demo wrote over the console's screen and nothing put
+; it back: the console returned reading picture as characters, which looks
+; like evenly spaced coloured bars, and scrolling does not mend it because
+; the driver scrolls by moving rows rather than rewriting them. The demos
+; no longer draw there, but a machine that ran the old ones has a ruined
+; text map until it is next switched off, and this fills it with spaces.
+; The text that was on screen is gone either way; this makes it blank and
+; usable rather than bars.
+;
+; Built as a CP/M .COM.
+; ============================================================================
+        ORG     0100h
+        JP      START
+BDOS    EQU     0005h
+
+START:
+        LD      (SAVESP), SP
+        CALL    XO_INIT
+        JP      C, NOCARD
+
+        LD      HL, XR_PB_GFX_CTRL      ; stop playfield B drawing anything
+        LD      DE, GFX_BLANK
+        CALL    XO_XR_WR
+        LD      HL, XR_PB_DISP_ADDR     ; and stop it pointing at the tilemap
+        LD      DE, 0
+        CALL    XO_XR_WR
+        LD      HL, XR_PB_LINE_LEN
+        LD      DE, 0
+        CALL    XO_XR_WR
+
+        LD      HL, XR_COLOR_A_ADDR     ; the card's own default colours back
+        LD      IX, PAL_DEF
+        LD      BC, 256
+        CALL    XO_XR_BLOCK
+
+        ; The console's text map, filled with spaces. $0F20 is what the
+        ; driver writes: bright white on black, character 32. 4,800 words
+        ; covers both of its builds, 80x30 and 80x60.
+        LD      HL, 0
+        LD      DE, 1
+        CALL    XO_VRAM_SETW
+        LD      DE, 00F20h
+        LD      BC, 4800
+        CALL    XO_VRAM_FILL
+
+        LD      DE, MSG_OK
+        LD      C, 9
+        CALL    BDOS
+        LD      SP, (SAVESP)
+        RET
+
+NOCARD:
+        LD      DE, MSG_NOCARD
+        LD      C, 9
+        JP      BDOS
+
+        INCLUDE "xosera.z80"
+        INCLUDE "xopal_default.inc"
+
+MSG_OK:     DEFB 13,10,"Playfield B blanked, palette A back to the card's defaults,",13,10,"console screen filled with spaces.",13,10,"$"
+MSG_NOCARD: DEFB 13,10,"No Xosera answered at base $A0.",13,10,"$"
+SAVESP:     DEFW 0

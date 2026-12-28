@@ -1,0 +1,687 @@
+; ============================================================================
+; fpu_diag.z80 - bring-up diagnostic for the MC68882 on Z180
+; ============================================================================
+; Runs the driver's paths in order of how much of the card each one needs, so
+; the first failure says where to look. Every expected value below is written
+; out as the bytes the format really holds, not computed, so the diagnostic
+; checks the driver rather than agreeing with it.
+;
+; Result on return:
+;   A = 0   PASS
+;   A = 1   FPU_INIT failed                         (E = error code)
+;   A = 2   FPU_LOAD_FP0 failed                     (E = error code)
+;   A = 3   FPU_STORE_FP0 failed                    (E = error code)
+;   A = 4   double round trip mismatched            (E = byte, B = got, C = want)
+;   A = 5   register-to-register op failed          (E = error code)
+;   A = 6   register-to-register result wrong       (E = byte, B = got, C = want)
+;   A = 7   single-precision load failed            (E = error code)
+;   A = 8   single-precision result wrong           (E = byte, B = got, C = want)
+;   A = 9   extended store failed                   (E = error code)
+;   A = 10  extended result wrong                   (E = byte, B = got, C = want)
+;   A = 11  long integer load failed                (E = error code)
+;   A = 12  long integer result wrong               (E = byte, B = got, C = want)
+;   A = 13  word integer store failed               (E = error code)
+;   A = 14  word integer result wrong               (E = byte, B = got, C = want)
+;   A = 15  comparison failed                       (E = error code)
+;   A = 16  condition test failed                   (E = error code)
+;   A = 17  condition test answered wrongly         (E = which test, 1 to 4)
+;   A = 18  fixed-sequence run failed               (E = error code)
+;   A = 19  fixed-sequence result wrong             (E = byte, B = got, C = want)
+;   A = 20  FPU_SET_BASE refused the base              (E = error code)
+;   A = 21  a driver call reported an error            (E = error code)
+;   A = 22  a value came back wrong                    (E = byte, B = got, C = want)
+;   A = 23  FSAVE gave a null frame, but the state had changed  (E = version)
+;   A = 24  the frame length disagrees with the format word
+;                                              (E = returned, B = implied)
+;
+; For 21 and 22 the byte at DIAG_TEST says which test it was, and ../build.sh
+; reads it out of the RAM dump and names it. DIAG_TEST is set by every test,
+; including the ones above with their own result codes, so a failure always
+; says where it happened.
+; ============================================================================
+
+        ORG     0100h
+
+; Which base the driver is pointed at. ../build.sh sim assembles this twice,
+; at $40 and at $60, with the device model moved to match, so that a port
+; access left out of the driver's patch table fails here rather than passing
+; on the base the module was assembled with.
+IFNDEF DIAGBASE
+DIAGBASE        EQU     040h
+ENDIF
+
+DIAG_START:
+        LD      A, 1
+        LD      (DIAG_TEST), A
+        LD      A, DIAGBASE
+        CALL    FPU_SET_BASE
+        JP      C, DIAG_E_BASE
+
+        CALL    FPU_INIT
+        JP      C, DIAG_E_INIT
+
+; --- 1. a double in and straight back out again -----------------------------
+        LD      A, 2
+        LD      (DIAG_TEST), A
+        LD      HL, VAL_1P5
+        CALL    FPU_LOAD_FP0
+        JP      C, DIAG_E_LOAD
+        LD      HL, BUF8
+        CALL    FPU_STORE_FP0
+        JP      C, DIAG_E_STORE
+        LD      HL, BUF8
+        LD      DE, VAL_1P5
+        LD      B, 8
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_RT
+
+; --- 2. register to register: fmove.x fp0,fp3, then read fp3 back ------------
+        LD      A, 3
+        LD      (DIAG_TEST), A
+        LD      DE, 00180h              ; fmove.x fp0,fp3
+        CALL    FPU_OP_RR
+        JP      C, DIAG_E_RR
+        LD      HL, BUF8
+        LD      A, FMT_DOUBLE
+        LD      C, 3
+        CALL    FPU_STORE_FPN
+        JP      C, DIAG_E_RR
+        LD      HL, BUF8
+        LD      DE, VAL_1P5
+        LD      B, 8
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_RRVAL
+
+; --- 3. single precision in, double out: the FPU does the conversion ---------
+        LD      A, 4
+        LD      (DIAG_TEST), A
+        LD      HL, VAL_1P5_S
+        LD      A, FMT_SINGLE
+        LD      C, 2
+        CALL    FPU_LOAD_FPN
+        JP      C, DIAG_E_SGL
+        LD      HL, BUF8
+        LD      A, FMT_DOUBLE
+        LD      C, 2
+        CALL    FPU_STORE_FPN
+        JP      C, DIAG_E_SGL
+        LD      HL, BUF8
+        LD      DE, VAL_1P5
+        LD      B, 8
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_SGLVAL
+
+; --- 4. extended out: twelve bytes, the format the registers really hold -----
+        LD      A, 5
+        LD      (DIAG_TEST), A
+        LD      HL, BUF12
+        LD      A, FMT_EXTENDED
+        LD      C, 0
+        CALL    FPU_STORE_FPN
+        JP      C, DIAG_E_EXT
+        LD      HL, BUF12
+        LD      DE, VAL_1P5_X
+        LD      B, 12
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_EXTVAL
+
+; --- 5. integers: a long word in, a word out --------------------------------
+        LD      A, 6
+        LD      (DIAG_TEST), A
+        LD      HL, VAL_1000_L
+        LD      A, FMT_LONG
+        LD      C, 4
+        CALL    FPU_LOAD_FPN
+        JP      C, DIAG_E_LNG
+        LD      HL, BUF8
+        LD      A, FMT_DOUBLE
+        LD      C, 4
+        CALL    FPU_STORE_FPN
+        JP      C, DIAG_E_LNG
+        LD      HL, BUF8
+        LD      DE, VAL_1000_D
+        LD      B, 8
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_LNGVAL
+
+        LD      A, 7
+        LD      (DIAG_TEST), A
+        LD      HL, BUF8
+        LD      A, FMT_WORD
+        LD      C, 4
+        CALL    FPU_STORE_FPN
+        JP      C, DIAG_E_WRD
+        LD      HL, BUF8
+        LD      DE, VAL_1000_W
+        LD      B, 2
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_WRDVAL
+
+; --- 6. the Condition CIR ----------------------------------------------------
+        LD      A, 8
+        LD      (DIAG_TEST), A
+; fp0 is 1.5 and fp1 gets 2.0, so fcmp.x fp1,fp0 leaves N set and Z clear.
+; Each test goes straight after the comparison it belongs to, because every
+; operation that produces a result rewrites the condition codes.
+        LD      HL, VAL_2P0
+        LD      A, FMT_DOUBLE
+        LD      C, 1
+        CALL    FPU_LOAD_FPN
+        JP      C, DIAG_E_CMP
+
+        LD      DE, 00438h              ; fcmp.x fp1,fp0: codes from fp0 - fp1
+        CALL    FPU_OP_RR
+        JP      C, DIAG_E_CMP
+
+        LD      A, PRED_OLT             ; 1.5 < 2.0 is true
+        CALL    FPU_TEST_COND
+        JP      C, DIAG_E_COND
+        CP      1
+        LD      E, 1
+        JP      NZ, DIAG_E_CONDVAL
+
+        LD      A, PRED_OGT             ; and greater than is false
+        CALL    FPU_TEST_COND
+        JP      C, DIAG_E_COND
+        OR      A
+        LD      E, 2
+        JP      NZ, DIAG_E_CONDVAL
+
+        LD      A, PRED_EQ              ; and so is equal
+        CALL    FPU_TEST_COND
+        JP      C, DIAG_E_COND
+        OR      A
+        LD      E, 3
+        JP      NZ, DIAG_E_CONDVAL
+
+        LD      DE, 00038h              ; fcmp.x fp0,fp0: equal to itself
+        CALL    FPU_OP_RR
+        JP      C, DIAG_E_CMP
+        LD      A, PRED_EQ
+        CALL    FPU_TEST_COND
+        JP      C, DIAG_E_COND
+        CP      1
+        LD      E, 4
+        JP      NZ, DIAG_E_CONDVAL
+
+; --- 7. the fixed-sequence path: fp7 = 1.5, doubled twice, so 6.0 ------------
+        LD      A, 9
+        LD      (DIAG_TEST), A
+        LD      HL, SEQ_TAB
+        LD      B, SEQ_LEN
+        CALL    FPU_SEQ_RR
+        JP      C, DIAG_E_SEQ
+        LD      HL, BUF8
+        LD      A, FMT_DOUBLE
+        LD      C, 7
+        CALL    FPU_STORE_FPN
+        JP      C, DIAG_E_SEQ
+        LD      HL, BUF8
+        LD      DE, VAL_6P0
+        LD      B, 8
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_SEQVAL
+
+
+; --- 8. arithmetic against a memory operand ---------------------------------
+; FPU_ADD, FPU_SUB, FPU_MUL and FPU_DIV go through FPU_BINARY_LOCKED, which
+; nothing else here reaches. All four results are exactly representable, so
+; they are checked byte for byte like everything above.
+        LD      HL, EXP_ADD
+        LD      (DIAG_EXP), HL
+        LD      A, 10
+        LD      BC, FPU_ADD
+        LD      HL, VAL_1P5
+        LD      DE, VAL_2P25
+        CALL    DIAG_BINARY
+        RET     C
+
+        LD      HL, EXP_SUB
+        LD      (DIAG_EXP), HL
+        LD      A, 11
+        LD      BC, FPU_SUB
+        LD      HL, VAL_1P5
+        LD      DE, VAL_2P25
+        CALL    DIAG_BINARY
+        RET     C
+
+        LD      HL, EXP_MUL
+        LD      (DIAG_EXP), HL
+        LD      A, 12
+        LD      BC, FPU_MUL
+        LD      HL, VAL_1P5
+        LD      DE, VAL_2P25
+        CALL    DIAG_BINARY
+        RET     C
+
+        LD      HL, EXP_DIV
+        LD      (DIAG_EXP), HL
+        LD      A, 13
+        LD      BC, FPU_DIV
+        LD      HL, VAL_1P5
+        LD      DE, VAL_0P5
+        CALL    DIAG_BINARY
+        RET     C
+
+; --- 9. the ROM constants ---------------------------------------------------
+; FMOVECR, which takes no operand at all. Checked exactly: the FPU holds pi
+; and e in extended precision and rounds on the way out, which should land on
+; the nearest double. If the real chip disagrees in the last bits that is
+; worth knowing rather than hiding behind a tolerance.
+        LD      A, 14
+        LD      (DIAG_TEST), A
+        CALL    FPU_LOAD_PI
+        JP      C, DIAG_E_CALL
+        LD      HL, BUF8
+        CALL    FPU_STORE_FP0
+        JP      C, DIAG_E_CALL
+        LD      HL, BUF8
+        LD      DE, EXP_PI
+        LD      B, 8
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_VAL
+
+        LD      A, 15
+        LD      (DIAG_TEST), A
+        CALL    FPU_LOAD_E
+        JP      C, DIAG_E_CALL
+        LD      HL, BUF8
+        CALL    FPU_STORE_FP0
+        JP      C, DIAG_E_CALL
+        LD      HL, BUF8
+        LD      DE, EXP_E
+        LD      B, 8
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_VAL
+
+; --- 10. square root, exactly -----------------------------------------------
+; sqrt(2.25) is 1.5 on the nose, so this checks FPU_UNARY_OP without any
+; tolerance at all.
+        LD      A, 16
+        LD      (DIAG_TEST), A
+        LD      HL, VAL_2P25
+        LD      IX, BUF8
+        CALL    FPU_SQRT
+        JP      C, DIAG_E_CALL
+        LD      HL, BUF8
+        LD      DE, VAL_1P5
+        LD      B, 8
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_VAL
+
+; --- 11. sin and cos together, and FPU_STORE_FP1 ----------------------------
+        LD      A, 17
+        LD      (DIAG_TEST), A
+        LD      HL, VAL_1P0
+        LD      IX, BUF8                ; sine
+        LD      IY, BUF12               ; cosine
+        CALL    FPU_SINCOS
+        JP      C, DIAG_E_CALL
+        LD      HL, BUF8 + 2
+        LD      DE, EXP_SIN1 + 2
+        LD      B, 6
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_VAL
+
+        LD      A, 18
+        LD      (DIAG_TEST), A
+        LD      HL, BUF12 + 2
+        LD      DE, EXP_COS1 + 2
+        LD      B, 6
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_VAL
+
+; FP1 still holds the cosine, so this reads it a second way.
+        LD      A, 19
+        LD      (DIAG_TEST), A
+        LD      HL, BUF8
+        CALL    FPU_STORE_FP1
+        JP      C, DIAG_E_CALL
+        LD      HL, BUF8 + 2
+        LD      DE, EXP_COS1 + 2
+        LD      B, 6
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_VAL
+
+; --- 12. the rest of the transcendentals ------------------------------------
+; Checked to the top six bytes of the eight. The FPU works in 80-bit extended
+; and rounds on store, while the device model works in C double, so the last
+; bits can differ for anything that is not exactly representable. Six bytes
+; leaves about eleven significant figures, which is far looser than that
+; difference and far tighter than a wrong command word. Every input is chosen
+; so the answer sits well away from a power of two, where a last-bit
+; difference would move the exponent and this comparison would overreact.
+        LD      A, 20
+        LD      BC, FPU_SIN
+        LD      HL, VAL_1P0
+        LD      DE, EXP_SIN1
+        CALL    DIAG_UNARY
+        RET     C
+
+        LD      A, 21
+        LD      BC, FPU_COS
+        LD      HL, VAL_1P0
+        LD      DE, EXP_COS1
+        CALL    DIAG_UNARY
+        RET     C
+
+        LD      A, 22
+        LD      BC, FPU_TAN
+        LD      HL, VAL_1P0
+        LD      DE, EXP_TAN1
+        CALL    DIAG_UNARY
+        RET     C
+
+        LD      A, 23
+        LD      BC, FPU_ATAN
+        LD      HL, VAL_1P0
+        LD      DE, EXP_ATAN1
+        CALL    DIAG_UNARY
+        RET     C
+
+        LD      A, 24
+        LD      BC, FPU_LOGN
+        LD      HL, VAL_10P0
+        LD      DE, EXP_LOGN
+        CALL    DIAG_UNARY
+        RET     C
+
+        LD      A, 25
+        LD      BC, FPU_LOG10
+        LD      HL, VAL_50P0
+        LD      DE, EXP_LOG10
+        CALL    DIAG_UNARY
+        RET     C
+
+        LD      A, 26
+        LD      BC, FPU_ETOX
+        LD      HL, VAL_1P0
+        LD      DE, EXP_ETOX
+        CALL    DIAG_UNARY
+        RET     C
+
+; --- 13. FSAVE and FRESTORE -------------------------------------------------
+; A value goes into FP0, the whole context is saved, FP0 is overwritten, the
+; context is restored and FP0 must be the first value again. The frame's own
+; length is checked against the size byte the chip put in the format word,
+; because that byte is the only thing that says how long the frame is and a
+; driver that assumed the MC68881's length would corrupt memory here.
+        LD      A, 27
+        LD      (DIAG_TEST), A
+        LD      HL, VAL_1P5
+        CALL    FPU_LOAD_FP0
+        JP      C, DIAG_E_CALL
+        LD      HL, FRAME_BUF
+        CALL    FPU_SAVE
+        JP      C, DIAG_E_CALL
+        LD      A, (FRAME_BUF)          ; the version byte. Zero would mean a
+        OR      A                       ; null frame, and the state has very
+        JP      Z, DIAG_E_SAVENULL      ; much changed by now
+        LD      A, (FRAME_BUF + 1)      ; the size of the internal state
+        ADD     A, 4                    ; plus the header of 6.4.2
+        CP      C
+        JP      NZ, DIAG_E_SAVELEN
+
+        LD      A, 28
+        LD      (DIAG_TEST), A
+        LD      HL, VAL_2P0             ; stamp on FP0
+        CALL    FPU_LOAD_FP0
+        JP      C, DIAG_E_CALL
+        LD      HL, FRAME_BUF
+        CALL    FPU_RESTORE
+        JP      C, DIAG_E_CALL
+; 6.4.5: FRESTORE puts back the user INVISIBLE state only. FP0 to FP7, the
+; FPCR and the FPSR are FMOVEM's business and come through untouched, so this
+; does not ask for FP0 back as 1.5. It will not come back, and asking for it
+; is what made this test fail on the board for the wrong reason. What
+; FRESTORE does promise is checked instead: the chip still takes an
+; instruction afterwards, and the state really did go back, which a second
+; FSAVE has to hand out byte for byte. That second part is the guard on the
+; long word order: feed the chip a reversed frame and it does not round trip.
+; The round trip is checked FIRST, with nothing run in between: the state
+; moves on as soon as an instruction executes, so a save taken after one
+; would differ for a good reason and prove nothing.
+        LD      HL, FRAME2_BUF          ; the state went back exactly
+        CALL    FPU_SAVE
+        JP      C, DIAG_E_CALL
+        LD      A, (FRAME_BUF + 1)      ; the size from the frame's own word
+        ADD     A, 4
+        CP      C
+        JP      NZ, DIAG_E_SAVELEN      ; A = implied, C = what came back
+        LD      B, A
+        LD      HL, FRAME_BUF
+        LD      DE, FRAME2_BUF
+        CALL    DIAG_CMP
+        JP      C, DIAG_E_VAL
+        LD      HL, BUF8                ; and the chip still takes work
+        CALL    FPU_STORE_FP0
+        JP      C, DIAG_E_CALL
+
+        XOR     A                       ; every test passed
+        RET
+
+DIAG_E_SAVENULL:
+        LD      E, A
+        LD      A, 23
+        RET
+DIAG_E_SAVELEN:
+        LD      B, A                    ; what the format word implies
+        LD      E, C                    ; what FPU_SAVE returned
+        LD      A, 24
+        RET
+
+
+; ============================================================================
+; DIAG_CALL_BC: call the routine whose address is in BC, leaving HL, DE and
+; IX as the routine's own arguments. Pushing the address and returning to it
+; is the usual way of calling a register pair on a Z80: the CALL that got
+; here left the return address underneath, so the routine's own RET lands
+; back at the caller.
+; ============================================================================
+DIAG_CALL_BC:
+        PUSH    BC
+        RET
+
+; ============================================================================
+; DIAG_BINARY: run a two-argument operation and check the result exactly.
+; Entry: A = test number, BC = the routine, HL = &a, DE = &b, and the
+;        expected value's address already in DIAG_EXP.
+; Exit:  CY=0 all well; CY=1 with A, E, B and C set as the result codes
+;        at the top of this file describe.
+; ============================================================================
+DIAG_BINARY:
+        LD      (DIAG_TEST), A
+        LD      IX, BUF8
+        CALL    DIAG_CALL_BC
+        JR      C, DIAG_H_CALLFAIL
+        LD      HL, BUF8
+        LD      DE, (DIAG_EXP)
+        LD      B, 8
+        CALL    DIAG_CMP
+        RET     NC
+        LD      A, 22
+        SCF
+        RET
+
+; ============================================================================
+; DIAG_UNARY: run a one-argument operation and check the top six bytes.
+; Entry: A = test number, BC = the routine, HL = &x, DE = &expected.
+; Exit:  as DIAG_BINARY.
+; ============================================================================
+DIAG_UNARY:
+        LD      (DIAG_TEST), A
+        PUSH    DE                      ; the expected value
+        LD      IX, BUF8
+        CALL    DIAG_CALL_BC
+        POP     DE
+        JR      C, DIAG_H_CALLFAIL
+        LD      HL, BUF8 + 2            ; skip the low two bytes
+        INC     DE
+        INC     DE
+        LD      B, 6
+        CALL    DIAG_CMP
+        RET     NC
+        LD      A, 22
+        SCF
+        RET
+
+DIAG_H_CALLFAIL:
+        LD      E, A                    ; the driver's error code
+        LD      A, 21
+        SCF
+        RET
+
+; These two are the same report for the tests written out straight rather
+; than through the helpers above, so that every failure looks the same.
+DIAG_E_CALL:    LD      E, A
+                LD      A, 21
+                RET
+DIAG_E_VAL:     LD      A, 22
+                RET
+
+; ============================================================================
+; DIAG_CMP: compare B bytes at (HL) against (DE).
+; Exit: CY=0 and everything matched.
+;       CY=1 with E = the index of the first difference, B = the byte that
+;       was read and C = the byte that was wanted.
+; ============================================================================
+DIAG_CMP:
+        PUSH    BC
+        LD      C, 0
+DIAG_CMP_L:
+        LD      A, (DE)
+        CP      (HL)
+        JR      NZ, DIAG_CMP_BAD
+        INC     HL
+        INC     DE
+        INC     C
+        DJNZ    DIAG_CMP_L
+        POP     BC
+        OR      A                       ; clear carry
+        RET
+DIAG_CMP_BAD:
+        LD      E, C                    ; which byte
+        LD      C, A                    ; what was wanted
+        LD      B, (HL)                 ; what was read
+        POP     AF                      ; drop the saved BC
+        SCF
+        RET
+
+; Each of these puts the driver's error code in E and the test number in A.
+DIAG_E_INIT:    LD      E, A
+                LD      A, 1
+                RET
+DIAG_E_LOAD:    LD      E, A
+                LD      A, 2
+                RET
+DIAG_E_STORE:   LD      E, A
+                LD      A, 3
+                RET
+DIAG_E_RT:      LD      A, 4
+                RET
+DIAG_E_RR:      LD      E, A
+                LD      A, 5
+                RET
+DIAG_E_RRVAL:   LD      A, 6
+                RET
+DIAG_E_SGL:     LD      E, A
+                LD      A, 7
+                RET
+DIAG_E_SGLVAL:  LD      A, 8
+                RET
+DIAG_E_EXT:     LD      E, A
+                LD      A, 9
+                RET
+DIAG_E_EXTVAL:  LD      A, 10
+                RET
+DIAG_E_LNG:     LD      E, A
+                LD      A, 11
+                RET
+DIAG_E_LNGVAL:  LD      A, 12
+                RET
+DIAG_E_WRD:     LD      E, A
+                LD      A, 13
+                RET
+DIAG_E_WRDVAL:  LD      A, 14
+                RET
+DIAG_E_CMP:     LD      E, A
+                LD      A, 15
+                RET
+DIAG_E_COND:    LD      E, A
+                LD      A, 16
+                RET
+DIAG_E_CONDVAL: LD      A, 17           ; E is already the test number
+                RET
+DIAG_E_SEQ:     LD      E, A
+                LD      A, 18
+                RET
+DIAG_E_SEQVAL:  LD      A, 19
+                RET
+DIAG_E_BASE:    LD      E, A
+                LD      A, 20
+                RET
+
+; ============================================================================
+; Expected values. All of them are written least significant byte first,
+; which is how the Z180 holds them in RAM and what the driver's operand
+; routines expect (docs/fpu-protocol.md section B).
+; ============================================================================
+
+; 1.5 as a 64-bit IEEE double is $3FF8000000000000
+VAL_1P5:        DEFB    000h,000h,000h,000h,000h,000h,0F8h,03Fh
+; 1.5 as a 32-bit IEEE single is $3FC00000
+VAL_1P5_S:      DEFB    000h,000h,0C0h,03Fh
+; 1.5 as 96-bit extended: sign 0, exponent $3FFF biased by 16383, sixteen
+; bits of nothing, then a mantissa of $C000000000000000 whose top bit is the
+; explicit integer bit. Big-endian that is 3F FF 00 00 C0 00 ... ; here it is
+; the other way round.
+VAL_1P5_X:      DEFB    000h,000h,000h,000h,000h,000h,000h,0C0h
+                DEFB    000h,000h,0FFh,03Fh
+; 2.0 as a double is $4000000000000000
+VAL_2P0:        DEFB    000h,000h,000h,000h,000h,000h,000h,040h
+; 6.0 as a double is $4018000000000000
+VAL_6P0:        DEFB    000h,000h,000h,000h,000h,000h,018h,040h
+; 1000 as a long word integer is $000003E8, as a word $03E8, and as a double
+; $408F400000000000
+VAL_1000_L:     DEFB    0E8h,003h,000h,000h
+VAL_1000_W:     DEFB    0E8h,003h
+VAL_1000_D:     DEFB    000h,000h,000h,000h,000h,040h,08Fh,040h
+
+; fp7 = fp0, then fp7 = fp7 + fp7 twice: 1.5, 3.0, 6.0
+SEQ_TAB:        DEFB    003h,080h               ; fmove.x fp0,fp7
+                DEFB    01Fh,0A2h               ; fadd.x  fp7,fp7
+                DEFB    01Fh,0A2h               ; fadd.x  fp7,fp7
+SEQ_LEN         EQU     3
+
+
+; Values for the tests above, every one of them computed rather than typed.
+VAL_1P0:        DEFB    000h,000h,000h,000h,000h,000h,0F0h,03Fh   ; 1.0
+VAL_2P25:       DEFB    000h,000h,000h,000h,000h,000h,002h,040h   ; 2.25
+VAL_0P5:        DEFB    000h,000h,000h,000h,000h,000h,0E0h,03Fh   ; 0.5
+VAL_10P0:       DEFB    000h,000h,000h,000h,000h,000h,024h,040h   ; 10.0
+VAL_50P0:       DEFB    000h,000h,000h,000h,000h,000h,049h,040h   ; 50.0
+EXP_ADD:        DEFB    000h,000h,000h,000h,000h,000h,00Eh,040h   ; 1.5 + 2.25 = 3.75, exact
+EXP_SUB:        DEFB    000h,000h,000h,000h,000h,000h,0E8h,0BFh   ; 1.5 - 2.25 = -0.75, exact
+EXP_MUL:        DEFB    000h,000h,000h,000h,000h,000h,00Bh,040h   ; 1.5 * 2.25 = 3.375, exact
+EXP_DIV:        DEFB    000h,000h,000h,000h,000h,000h,008h,040h   ; 1.5 / 0.5 = 3.0, exact
+EXP_PI:         DEFB    018h,02Dh,044h,054h,0FBh,021h,009h,040h   ; pi
+EXP_E:          DEFB    069h,057h,014h,08Bh,00Ah,0BFh,005h,040h   ; e
+EXP_SIN1:       DEFB    0EEh,00Ch,009h,08Fh,054h,0EDh,0EAh,03Fh   ; sin(1) = 0.8414709848078965
+EXP_COS1:       DEFB    08Ch,006h,0B5h,00Fh,028h,04Ah,0E1h,03Fh   ; cos(1) = 0.54030230586813977
+EXP_TAN1:       DEFB    0A6h,0E3h,0BEh,05Ch,024h,0EBh,0F8h,03Fh   ; tan(1) = 1.5574077246549023
+EXP_ATAN1:      DEFB    018h,02Dh,044h,054h,0FBh,021h,0E9h,03Fh   ; atan(1) = 0.78539816339744828
+EXP_LOGN:       DEFB    016h,055h,0B5h,0BBh,0B1h,06Bh,002h,040h   ; ln(10) = 2.3025850929940459
+EXP_LOG10:      DEFB    080h,021h,0D8h,02Bh,0FBh,02Eh,0FBh,03Fh   ; log10(50) = 1.6989700043360187
+EXP_ETOX:       DEFB    069h,057h,014h,08Bh,00Ah,0BFh,005h,040h   ; e^1 = 2.7182818284590451
+
+DIAG_TEST:      DEFS    1               ; which test is running
+DIAG_EXP:       DEFS    2               ; where DIAG_BINARY finds its answer
+BUF8:           DEFS    8
+BUF12:          DEFS    12
+
+        INCLUDE "mc68882.z80"
+
+; After the include, because FRAME_MAX is the driver's to define: one home
+; for the largest state frame this family produces.
+FRAME_BUF:      DEFS    FRAME_MAX
+FRAME2_BUF:     DEFS    FRAME_MAX       ; the second save, to prove the round trip

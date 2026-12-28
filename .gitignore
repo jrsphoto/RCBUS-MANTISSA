@@ -1,0 +1,16 @@
+# Build products: every build.sh writes into its own build/ folder.
+build/
+__pycache__/
+
+# The simulator is built from the z88dk source, which is not kept here.
+simulator/work/
+simulator/z88dk-ticks
+simulator/z88dk-src-*.tgz
+
+# KiCad per-user state, backups and lock files.
+*-backups/
+*.kicad_prl
+*.lck
+*.bak
+fp-info-cache
+~*

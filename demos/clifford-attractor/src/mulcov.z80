@@ -1,0 +1,70 @@
+; Coverage check for MUL8SHR: run the real routine, not a model of it, over
+; every input the plot can hand it, and mark which output columns it can
+; reach. A mapping that silently cannot reach half its range drew the
+; attractor as a grid of blocks, and a Python model of the routine would
+; have agreed with whichever version it was written to match.
+        ORG     0100h
+        JP      START
+START:
+        LD      HL, 0                   ; clear the coverage bitmap
+        LD      (COUNT), HL
+        LD      HL, COVER
+        LD      DE, COVER + 1
+        LD      BC, 83
+        LD      (HL), 0
+        LDIR
+
+        LD      HL, 0
+        LD      (INP), HL
+LOOP:
+        LD      HL, (INP)
+        LD      A, GAIN
+        CALL    MUL8SHR
+        LD      DE, LIMIT               ; the same clamp the plot uses
+        OR      A
+        SBC     HL, DE
+        ADD     HL, DE
+        JR      C, OK
+        EX      DE, HL
+OK:
+                                        ; set bit (HL) of COVER
+        LD      A, L
+        AND     007h
+        LD      B, A
+        LD      A, L
+        SRL     H
+        RRA
+        SRL     H
+        RRA
+        SRL     H
+        RRA
+        LD      E, A
+        LD      D, H
+        LD      HL, COVER
+        ADD     HL, DE
+        LD      A, 1
+        INC     B
+SHIFT:
+        DEC     B
+        JR      Z, SET
+        ADD     A, A
+        JR      SHIFT
+SET:
+        OR      (HL)
+        LD      (HL), A
+
+        LD      HL, (INP)
+        INC     HL
+        LD      (INP), HL
+        LD      DE, NINPUT
+        OR      A
+        SBC     HL, DE
+        JR      NZ, LOOP
+DONE:
+        RET
+
+        INCLUDE "mul8shr.inc"
+
+INP:     DEFW   0
+COUNT:   DEFW   0
+COVER:   DEFS   84

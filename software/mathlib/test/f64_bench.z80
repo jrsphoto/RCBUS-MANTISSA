@@ -1,0 +1,93 @@
+; ============================================================================
+; f64_bench.z80 - what one double operation costs, in T-states.
+;
+; Built once per operation with -DBOP=n, because the only clock available here
+; is z88dk-ticks' own cycle count and that is read at exit, not by the program.
+; BREPS operations run between B_START and B_END; the build script divides,
+; and subtracts the figure for BOP=0, which is the loop and nothing else.
+;
+; What it is for is the one question this stage has to answer about doubles:
+; how much of an operation is the format conversion. Each one converts two
+; operands on the way to the chip and the result on the way back, and that
+; cost is why the kernel API exists.
+; ============================================================================
+        ORG     0100h
+        JP      B_ENTRY
+
+BREPS   EQU     32
+
+B_ENTRY:
+        CALL    _fpu_start
+        LD      A, L
+        LD      (BRC), A
+        OR      A
+        JP      NZ, B_DONE
+        LD      HL, B_X                 ; the accumulator starts holding one
+        CALL    l_f64_load              ; of the operands
+        LD      A, BREPS
+        LD      (BCNT), A
+
+B_START:
+        LD      HL, B_X
+        CALL    l_f64_dldpsh            ; what the compiler emits before every
+        LD      HL, B_Y                 ; binary operation, so it is part of
+        CALL    l_f64_load              ; the cost of one
+
+IF BOP = 0
+        POP     HL                      ; the empty case still has to take the
+        POP     DE                      ; pushed operand back off, the way an
+        LD      HL, 8                   ; operation would
+        ADD     HL, SP
+        LD      SP, HL
+        PUSH    DE
+        PUSH    HL
+        POP     HL
+ENDIF
+IF BOP = 1
+        CALL    l_f64_add
+ENDIF
+IF BOP = 2
+        CALL    l_f64_sub
+ENDIF
+IF BOP = 3
+        CALL    l_f64_mul
+ENDIF
+IF BOP = 4
+        CALL    l_f64_div
+ENDIF
+IF BOP = 5
+        CALL    l_f64_lt
+ENDIF
+IF BOP = 6
+        CALL    sqrt
+ENDIF
+IF BOP = 7
+        CALL    cos
+ENDIF
+IF BOP = 8
+        LD      HL, B_X                 ; the two conversions on their own, so
+        LD      DE, B_I                 ; their share of the figures above can
+        CALL    MBF64_TO_IEEE           ; be told from the chip's
+        LD      HL, B_I
+        LD      DE, B_X
+        CALL    MBF64_FROM_IEEE
+ENDIF
+        LD      A, (BCNT)
+        DEC     A
+        LD      (BCNT), A
+        JP      NZ, B_START
+B_END:
+
+B_DONE:
+        JP      B_DONE
+
+        INCLUDE "mc68882_f64.asm"
+
+        SECTION rodata_compiler
+B_X:    DEFB    000h, 000h, 000h, 000h, 000h, 000h, 020h, 082h  ; 2.5
+B_Y:    DEFB    0D0h, 0CCh, 0CCh, 0CCh, 0CCh, 0CCh, 04Ch, 07Dh  ; 0.1
+
+        SECTION bss_compiler
+BCNT:   DEFS    1
+BRC:    DEFS    1
+B_I:    DEFS    8

@@ -1,0 +1,453 @@
+; ============================================================================
+; mandel_fpu.z80 - Mandelbrot on the MC68882, console output.
+;
+; The whole pixel stays inside FP0 to FP7. Thirteen register-to-register
+; command words an iteration, two bytes each to the Command CIR, and not one
+; operand byte. The Z180 does no floating point in this demo at all: it sends
+; command words, reads one true-or-false answer an iteration, and counts.
+;
+; Register plan, from README.md, with one change: FP7 holds the x step, so
+; cr advances on the chip with a single command word. That takes the operand
+; traffic down from two transfers a pixel to two a row.
+;
+;   FP0 zr          FP4 scratch: zr^2, then the magnitude, then zr_new
+;   FP1 zi          FP5 zi^2
+;   FP2 cr          FP6 4.0, the escape radius squared, built once per image
+;   FP3 ci          FP7 the x step, loaded once per image
+;
+; Built as a CP/M .COM. It draws a row at a time and prints the row once it is
+; timed, so the figures leave console output out.
+; ============================================================================
+        ORG     0100h
+
+        JP      START                   ; CP/M enters at $0100, so this must
+                                        ; be the first byte the file emits:
+                                        ; the data below would otherwise run
+                                        ; as instructions
+IFDEF SIM
+        INCLUDE "mandel_data_sim.inc"
+ELSE
+        INCLUDE "mandel_data.inc"
+ENDIF
+
+XOSERA_TIMER_H  EQU     0A4h
+XOSERA_TIMER_L  EQU     0A5h
+IFDEF SIM
+        DEFC   BDOS = SIMRET           ; the simulator has no BDOS
+ELSE
+        DEFC   BDOS = 0005h
+ENDIF
+
+; Per-image setup. FMOVECR 1.0 into FP6, double it twice to make 4.0.
+CMD_CR_ONE_6    EQU     05F32h          ; FMOVECR #$32 (1.0), FP6
+CMD_DBL_6       EQU     01B22h          ; FADD.X FP6, FP6
+CMD_LD_STEP7    EQU     04780h          ; FMOVE.S <ea>, FP7
+CMD_LD_CI3      EQU     04580h          ; FMOVE.S <ea>, FP3
+CMD_LD_XMIN2    EQU     04500h          ; FMOVE.S <ea>, FP2
+CMD_CR_ZERO_0   EQU     05C0Fh          ; FMOVECR #$0F (0.0), FP0
+CMD_CR_ZERO_1   EQU     05C8Fh          ; FMOVECR #$0F (0.0), FP1
+CMD_ADV_CR      EQU     01D22h          ; FADD.X FP7, FP2   cr = cr + x_step
+
+SIMRET: RET                     ; stands in for BDOS in the simulator
+
+START:
+        LD      (SAVESP), SP
+        CALL    _fpu_start
+        LD      A, L
+        OR      A
+        JP      NZ, ERR_NOFPU
+
+        LD      DE, MSG_HDR
+        CALL    PRSTR
+
+        CALL    FPU_LOCK_GET            ; held for the whole image; it is a
+        JP      C, ERR_FPU              ; flag, not an interrupt mask
+
+; --- per image: FP6 = 4.0, FP7 = x_step
+        LD      A, 1
+        LD      (STAGE), A
+        LD      HL, SEQ_INIT
+        LD      B, 3
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+        LD      A, 2
+        LD      (STAGE), A
+        LD      HL, X_STEP
+        LD      DE, CMD_LD_STEP7
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+
+        LD      HL, CI_TAB
+        LD      (CIPTR), HL
+        LD      A, MROWS
+        LD      (ROWCNT), A
+
+; ============================ one row =======================================
+ROWLOOP:
+        LD      A, 3
+        LD      (STAGE), A
+        LD      HL, (CIPTR)             ; ci for this row
+        LD      DE, CMD_LD_CI3
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      A, 4
+        LD      (STAGE), A
+        LD      HL, X_MIN               ; cr back to the left edge
+        LD      DE, CMD_LD_XMIN2
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+
+        LD      HL, ROWBUF
+        LD      (BUFPTR), HL
+        LD      A, MCOLS
+        LD      (COLCNT), A
+        CALL    RDTIME                  ; time the arithmetic, not the printing
+        LD      (T_ROW), HL
+
+; ============================ one pixel =====================================
+PIXLOOP:
+        LD      A, 5
+        LD      (STAGE), A
+        LD      HL, SEQ_ZERO            ; zr = zi = 0, from the constant ROM
+        LD      B, 2
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+        XOR     A
+        LD      (ITER), A
+
+ITLOOP:
+        LD      A, 6
+        LD      (STAGE), A
+        LD      HL, SEQ_A               ; magnitude, then compare with 4.0
+        LD      B, 6
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+        LD      A, 7
+        LD      (STAGE), A
+        LD      L, PRED_OGT             ; the test belongs here, before any
+        CALL    FPU_TEST_COND_I         ; later operation rewrites the codes
+        JP      C, ERR_FPU
+        OR      A
+        JR      NZ, ESCAPED
+
+        LD      A, 8
+        LD      (STAGE), A
+        LD      HL, SEQ_B               ; z = z^2 + c
+        LD      B, 7
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+
+        LD      HL, ITERS               ; one more iteration, 32-bit
+        INC     (HL)
+        JR      NZ, NOCARRY
+        INC     HL
+        INC     (HL)
+        JR      NZ, NOCARRY
+        INC     HL
+        INC     (HL)
+        JR      NZ, NOCARRY
+        INC     HL
+        INC     (HL)
+NOCARRY:
+        LD      A, (ITER)
+        INC     A
+        LD      (ITER), A
+        CP      MAXITER
+        JR      C, ITLOOP
+
+ESCAPED:
+        LD      A, (ITER)               ; iterations to a character
+        LD      B, 6
+        LD      C, 0
+RAMPDIV:
+        SUB     B
+        JR      C, RAMPGOT
+        INC     C
+        JR      RAMPDIV
+RAMPGOT:
+        LD      A, C
+        CP      10
+        JR      C, RAMPOK
+        LD      A, 9
+RAMPOK:
+        LD      HL, RAMP
+        LD      E, A
+        LD      D, 0
+        ADD     HL, DE
+        LD      A, (HL)
+        LD      HL, (BUFPTR)
+        LD      (HL), A
+        INC     HL
+        LD      (BUFPTR), HL
+
+        LD      A, 9
+        LD      (STAGE), A
+        LD      DE, CMD_ADV_CR          ; cr = cr + x_step, on the chip
+        CALL    FPU_OP_RR_I
+        JP      C, ERR_FPU
+
+        LD      HL, COLCNT
+        DEC     (HL)
+        JP      NZ, PIXLOOP
+
+; --- row done: add its time in, then print it
+        CALL    RDTIME
+        LD      DE, (T_ROW)
+        OR      A
+        SBC     HL, DE                  ; ticks this row took
+        EX      DE, HL
+        LD      HL, (TICKS + 0)
+        ADD     HL, DE
+        LD      (TICKS + 0), HL
+        JR      NC, NOTCARRY
+        LD      HL, (TICKS + 2)
+        INC     HL
+        LD      (TICKS + 2), HL
+NOTCARRY:
+        LD      HL, (BUFPTR)
+        LD      (HL), '$'
+        LD      DE, ROWBUF
+        CALL    PRSTR
+        LD      DE, MSG_NL
+        CALL    PRSTR
+
+        LD      HL, (CIPTR)             ; next row's ci
+        LD      DE, 4
+        ADD     HL, DE
+        LD      (CIPTR), HL
+        LD      HL, ROWCNT
+        DEC     (HL)
+        JP      NZ, ROWLOOP
+
+        CALL    FPU_LOCK_PUT
+
+; ============================ the figures ===================================
+        LD      DE, MSG_ITERS
+        CALL    PRSTR
+        LD      HL, ITERS
+        CALL    PRDEC32
+        LD      DE, MSG_TICKS
+        CALL    PRSTR
+        LD      HL, TICKS
+        CALL    PRSECS
+        LD      DE, MSG_MS
+        CALL    PRSTR
+DONE:
+        LD      SP, (SAVESP)
+        RET
+
+ERR_NOFPU:
+        LD      DE, MSG_NOFPU
+        JP      PRSTR
+ERR_FPU:
+        LD      (FERR), A
+        CALL    FPU_LOCK_PUT
+        LD      DE, MSG_FERR
+        CALL    PRSTR
+        LD      A, (FERR)
+        CALL    PRHEX8
+        LD      DE, MSG_STAGE
+        CALL    PRSTR
+        LD      A, (STAGE)
+        CALL    PRHEX8
+        LD      DE, MSG_NL
+        JP      PRSTR
+
+; HL = XM_TIMER on the Xosera card, 0.1 ms a count. Reading the high byte
+; latches the low, so the pair cannot tear.
+RDTIME:
+        IN      A, (XOSERA_TIMER_H)
+        LD      H, A
+        IN      A, (XOSERA_TIMER_L)
+        LD      L, A
+        RET
+
+PRSTR:
+        LD      C, 9
+        JP      BDOS
+
+; Print the 32-bit value at HL in decimal, by repeated division by ten.
+PRDEC32:
+        LD      DE, NUM
+        LD      BC, 4
+        LDIR
+        LD      IX, DIGITS
+        LD      C, 0
+PD_LOOP:
+        CALL    DIV10_32
+        ADD     A, '0'
+        LD      (IX + 0), A
+        INC     IX
+        INC     C
+        LD      HL, (NUM + 0)
+        LD      DE, (NUM + 2)
+        LD      A, H
+        OR      L
+        OR      D
+        OR      E
+        JR      NZ, PD_LOOP
+PD_OUT:
+        DEC     IX
+        LD      A, (IX + 0)
+        PUSH    BC
+        LD      E, A
+        LD      C, 2
+        CALL    BDOS
+        POP     BC
+        DEC     C
+        JR      NZ, PD_OUT
+        RET
+
+; (NUM..NUM+3) /= 10, remainder in A. Shifts the dividend left through A and
+; subtracts, building the quotient into the bits the shift frees up.
+; PRSECS - print the 32-bit count at HL as seconds, to one decimal place.
+;
+; The card's timer counts tenths of a millisecond. That is the unit it counts
+; in, not one anyone reads: ten thousand of them make a second. So this drops
+; three digits and prints what is left with a point before the last one.
+PRSECS:
+        LD      DE, NUM
+        LD      BC, 4
+        LDIR
+        CALL    DIV10_32                ; tenths of a ms to ms
+        CALL    DIV10_32                ; to hundredths of a second
+        CALL    DIV10_32                ; to tenths of a second
+        LD      IX, DIGITS
+        LD      C, 0
+PS_LOOP:
+        CALL    DIV10_32                ; C survives this; only B is used
+        ADD     A, '0'
+        LD      (IX + 0), A
+        INC     IX
+        INC     C
+        LD      A, C
+        CP      1
+        JR      NZ, PS_MORE
+        LD      A, '.'                  ; the point goes straight after the
+        LD      (IX + 0), A             ; tenths, which came out first
+        INC     IX
+        INC     C
+PS_MORE:
+        LD      HL, (NUM + 0)
+        LD      DE, (NUM + 2)
+        LD      A, H
+        OR      L
+        OR      D
+        OR      E
+        JR      NZ, PS_LOOP
+        LD      A, C                    ; under a second: still print the 0,
+        CP      2                       ; so a short run reads 0.4 and not .4
+        JR      NZ, PS_OUT
+        LD      A, '0'
+        LD      (IX + 0), A
+        INC     IX
+        INC     C
+PS_OUT:
+        DEC     IX                      ; built least significant first, so
+        LD      A, (IX + 0)             ; it prints back to front
+        PUSH    BC
+        LD      E, A
+        LD      C, 2
+        CALL    BDOS
+        POP     BC
+        DEC     C
+        JR      NZ, PS_OUT
+        RET
+
+DIV10_32:
+        XOR     A
+        LD      B, 32
+DV_LOOP:
+        PUSH    BC
+        OR      A
+        LD      HL, NUM
+        RL      (HL)
+        INC     HL
+        RL      (HL)
+        INC     HL
+        RL      (HL)
+        INC     HL
+        RL      (HL)
+        RLA
+        CP      10
+        JR      C, DV_NEXT
+        SUB     10
+        LD      HL, NUM
+        SET     0, (HL)
+DV_NEXT:
+        POP     BC
+        DJNZ    DV_LOOP
+        RET
+
+PRHEX8:
+        PUSH    AF
+        RRCA
+        RRCA
+        RRCA
+        RRCA
+        CALL    PRNIB
+        POP     AF
+PRNIB:
+        AND     00Fh
+        ADD     A, 090h
+        DAA
+        ADC     A, 040h
+        DAA
+        LD      E, A
+        LD      C, 2
+        JP      BDOS
+
+        INCLUDE "mc68882_f32.asm"
+
+; --- the command word runs -------------------------------------------------
+; Most significant byte first, as FPU_SEQ_RR reads them.
+SEQ_INIT:                               ; once per image: FP6 = 4.0
+        DEFB    05Fh, 032h              ; FMOVECR #$32 (1.0), FP6
+        DEFB    01Bh, 022h              ; FADD.X FP6, FP6    2.0
+        DEFB    01Bh, 022h              ; FADD.X FP6, FP6    4.0
+SEQ_ZERO:                               ; once per pixel
+        DEFB    05Ch, 00Fh              ; FMOVECR #$0F (0.0), FP0
+        DEFB    05Ch, 08Fh              ; FMOVECR #$0F (0.0), FP1
+SEQ_A:                                  ; magnitude, then the comparison
+        DEFB    002h, 000h              ; FMOVE.X FP0, FP4     fp4 = zr
+        DEFB    012h, 023h              ; FMUL.X  FP4, FP4     fp4 = zr^2
+        DEFB    006h, 080h              ; FMOVE.X FP1, FP5     fp5 = zi
+        DEFB    016h, 0A3h              ; FMUL.X  FP5, FP5     fp5 = zi^2
+        DEFB    016h, 022h              ; FADD.X  FP5, FP4     zr^2 + zi^2
+        DEFB    01Ah, 038h              ; FCMP.X  FP6, FP4     against 4.0
+SEQ_B:                                  ; z = z^2 + c
+        DEFB    000h, 0A3h              ; FMUL.X  FP0, FP1     fp1 = zr*zi
+        DEFB    004h, 0A2h              ; FADD.X  FP1, FP1     2*zr*zi
+        DEFB    00Ch, 0A2h              ; FADD.X  FP3, FP1     zi_new, + ci
+        DEFB    016h, 028h              ; FSUB.X  FP5, FP4     back to zr^2
+        DEFB    016h, 028h              ; FSUB.X  FP5, FP4     minus zi^2
+        DEFB    00Ah, 022h              ; FADD.X  FP2, FP4     + cr
+        DEFB    010h, 000h              ; FMOVE.X FP4, FP0     zr_new
+
+RAMP:     DEFB  " .:-=+*#%@"
+MSG_HDR:  DEFB  13,10,"Mandelbrot on the MC68882, 78x30, 60 iterations",13,10,13,10,"$"
+MSG_NL:   DEFB  13,10,"$"
+MSG_ITERS: DEFB 13,10,"iterations: $"
+MSG_TICKS: DEFB 13,10,"time:       $"
+MSG_MS:   DEFB  " seconds",13,10,"$"
+MSG_NOFPU: DEFB 13,10,"No FPU answered. Is the card in?",13,10,"$"
+MSG_FERR: DEFB  13,10,"FPU error $$"
+MSG_STAGE: DEFB " at stage $$"
+
+SAVESP:  DEFW   0
+CIPTR:   DEFW   0
+BUFPTR:  DEFW   0
+T_ROW:   DEFW   0
+ROWCNT:  DEFB   0
+COLCNT:  DEFB   0
+ITER:    DEFB   0
+FERR:    DEFB   0
+STAGE:   DEFB   0
+ITERS:   DEFB   0, 0, 0, 0
+TICKS:   DEFB   0, 0, 0, 0
+NUM:     DEFB   0, 0, 0, 0
+DIGITS:  DEFS   12
+ROWBUF:  DEFS   MCOLS + 2

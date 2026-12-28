@@ -1,0 +1,196 @@
+; ============================================================================
+; f64_test.z80 - known-answer tests for the double backend, against the chip.
+;
+; Every case is driven through the bindings exactly the way the compiler
+; drives them: the left operand pushed with l_f64_dldpsh, the right loaded
+; with l_f64_load, then the operation, then l_f64_store. So what is tested is
+; the whole path a C expression takes, the stack handling and the format
+; conversions included, and not just the arithmetic in the middle.
+;
+; Three tables, because the three kinds of entry point answer differently: a
+; binary operation leaves eight bytes in the accumulator, a comparison leaves
+; 1 or 0 in HL, and the one-instruction maths takes one argument rather than
+; two. test/check_f64.py builds all three and checks what comes back.
+; ============================================================================
+        ORG     0100h
+        JP      T_START
+
+        INCLUDE "f64_test_vec.inc"
+
+T_START:
+        CALL    _fpu_start              ; the card, or there is nothing to test
+        LD      A, L
+        LD      (STARTRC), A
+        OR      A
+        JP      NZ, T_END
+
+; ---- binary operations ----------------------------------------------------
+        LD      HL, AOPS
+        LD      (TP), HL
+        LD      HL, RES_A
+        LD      (RP), HL
+        LD      A, NAOP
+        LD      (CNT), A
+        OR      A
+        JR      Z, CDO
+ADO:
+        LD      HL, (TP)                ; the op code, then the two operands
+        LD      A, (HL)
+        LD      (OPC), A
+        INC     HL
+        CALL    l_f64_dldpsh            ; left into FA and onto the stack
+        LD      HL, (TP)                ; past the op code and the left operand
+        LD      BC, 9
+        ADD     HL, BC
+        CALL    l_f64_load              ; right into FA
+        LD      A, (OPC)
+        CP      1
+        JR      C, A_ADD
+        JR      Z, A_SUB
+        CP      3
+        JR      C, A_MUL
+        CALL    l_f64_div
+        JR      A_SAVE
+A_ADD:  CALL    l_f64_add
+        JR      A_SAVE
+A_SUB:  CALL    l_f64_sub
+        JR      A_SAVE
+A_MUL:  CALL    l_f64_mul
+A_SAVE:
+        LD      HL, (RP)
+        CALL    l_f64_store
+        LD      HL, (TP)                ; 1 + 8 + 8 to the next case
+        LD      BC, 17
+        ADD     HL, BC
+        LD      (TP), HL
+        LD      HL, (RP)
+        LD      BC, 8
+        ADD     HL, BC
+        LD      (RP), HL
+        LD      A, (CNT)
+        DEC     A
+        LD      (CNT), A
+        JR      NZ, ADO
+
+; ---- comparisons ----------------------------------------------------------
+CDO:
+        LD      HL, COPS
+        LD      (TP), HL
+        LD      HL, RES_C
+        LD      (RP), HL
+        LD      A, NCOP
+        LD      (CNT), A
+        OR      A
+        JR      Z, UDO
+CLOOP:
+        LD      HL, (TP)
+        LD      A, (HL)
+        LD      (OPC), A
+        INC     HL
+        CALL    l_f64_dldpsh
+        LD      HL, (TP)
+        LD      BC, 9
+        ADD     HL, BC
+        CALL    l_f64_load
+        LD      A, (OPC)
+        LD      HL, CTAB                ; CTAB holds a JP per comparison
+        LD      E, A
+        LD      D, 0
+        ADD     HL, DE
+        ADD     HL, DE
+        ADD     HL, DE
+        LD      DE, C_BACK
+        PUSH    DE                      ; so the JP in the table returns here
+        JP      (HL)
+C_BACK:
+        LD      A, L                    ; 1 or 0
+        LD      HL, (RP)
+        LD      (HL), A
+        LD      HL, (TP)
+        LD      BC, 17
+        ADD     HL, BC
+        LD      (TP), HL
+        LD      HL, (RP)
+        INC     HL
+        LD      (RP), HL
+        LD      A, (CNT)
+        DEC     A
+        LD      (CNT), A
+        JR      NZ, CLOOP
+
+; ---- the one-instruction maths --------------------------------------------
+UDO:
+        LD      HL, UOPS
+        LD      (TP), HL
+        LD      HL, RES_U
+        LD      (RP), HL
+        LD      A, NUOP
+        LD      (CNT), A
+        OR      A
+        JR      Z, T_END
+ULOOP:
+        LD      HL, (TP)
+        LD      A, (HL)
+        LD      (OPC), A
+        INC     HL
+        CALL    l_f64_load              ; the argument into FA
+        LD      A, (OPC)
+        LD      HL, UTAB
+        LD      E, A
+        LD      D, 0
+        ADD     HL, DE
+        ADD     HL, DE
+        ADD     HL, DE
+        LD      DE, U_BACK
+        PUSH    DE
+        JP      (HL)
+U_BACK:
+        LD      HL, (RP)
+        CALL    l_f64_store
+        LD      HL, (TP)                ; 1 + 8 to the next case
+        LD      BC, 9
+        ADD     HL, BC
+        LD      (TP), HL
+        LD      HL, (RP)
+        LD      BC, 8
+        ADD     HL, BC
+        LD      (RP), HL
+        LD      A, (CNT)
+        DEC     A
+        LD      (CNT), A
+        JR      NZ, ULOOP
+
+T_END:
+        JP      T_END
+
+; Jump tables, three bytes an entry, indexed by the op code in the vectors.
+CTAB:
+        JP      l_f64_eq
+        JP      l_f64_ne
+        JP      l_f64_lt
+        JP      l_f64_le
+        JP      l_f64_gt
+        JP      l_f64_ge
+UTAB:
+        JP      sqrt
+        JP      sin
+        JP      cos
+        JP      tan
+        JP      atan
+        JP      exp
+        JP      log
+        JP      log10
+        JP      fabs
+        JP      l_f64_negate
+
+        INCLUDE "mc68882_f64.asm"
+
+        SECTION bss_compiler
+TP:        DEFS 2
+RP:        DEFS 2
+CNT:       DEFS 1
+OPC:       DEFS 1
+STARTRC:   DEFS 1
+RES_A:     DEFS NAOP * 8
+RES_C:     DEFS NCOP
+RES_U:     DEFS NUOP * 8

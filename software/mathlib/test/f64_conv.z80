@@ -1,0 +1,81 @@
+; ============================================================================
+; f64_conv.z80 - drive the MBF64 and IEEE conversions over a table of values.
+;
+; The conversions are the foundation of the whole double backend: every
+; arithmetic operation passes its operands through them, so a fault here looks
+; like an arithmetic fault and would be hunted for in the wrong place. They
+; also need no FPU, which is why this harness is separate from the one that
+; tests the arithmetic: it runs under plain z88dk-ticks and says something
+; even when there is no MC68882 model to talk to.
+;
+; For each value in the table it converts to IEEE, converts that back, and
+; records the driver's error byte. test/check_conv.py then compares all three
+; against the same arithmetic written separately in test/mbf64.py, which was
+; itself checked against constants the compiler emitted.
+; ============================================================================
+        ORG     0100h
+        JP      T_START
+
+        INCLUDE "f64_conv_vec.inc"
+
+T_START:
+        LD      HL, VECS
+        LD      (SRCP), HL
+        LD      HL, RES_I
+        LD      (DSTI), HL
+        LD      HL, RES_M
+        LD      (DSTM), HL
+        LD      HL, RES_E
+        LD      (DSTE), HL
+        LD      A, NVEC
+        LD      (CNT), A
+
+CLOOP:
+        XOR     A                       ; a clean error byte for each value, so
+        LD      (___mc68882_errno), A   ; one range case cannot colour the next
+
+        LD      HL, (SRCP)
+        LD      DE, (DSTI)
+        CALL    MBF64_TO_IEEE
+
+        LD      HL, (DSTI)
+        LD      DE, (DSTM)
+        CALL    MBF64_FROM_IEEE
+
+        LD      A, (___mc68882_errno)
+        LD      HL, (DSTE)
+        LD      (HL), A
+
+        LD      HL, (SRCP)              ; on to the next, all four at once
+        LD      BC, 8
+        ADD     HL, BC
+        LD      (SRCP), HL
+        LD      HL, (DSTI)
+        ADD     HL, BC
+        LD      (DSTI), HL
+        LD      HL, (DSTM)
+        ADD     HL, BC
+        LD      (DSTM), HL
+        LD      HL, (DSTE)
+        INC     HL
+        LD      (DSTE), HL
+
+        LD      A, (CNT)
+        DEC     A
+        LD      (CNT), A
+        JR      NZ, CLOOP
+
+T_END:
+        JP      T_END
+
+        INCLUDE "mc68882_f64.asm"
+
+        SECTION bss_compiler
+SRCP:   DEFS    2
+DSTI:   DEFS    2
+DSTM:   DEFS    2
+DSTE:   DEFS    2
+CNT:    DEFS    1
+RES_I:  DEFS    NVEC * 8                ; what each value became in IEEE
+RES_M:  DEFS    NVEC * 8                ; and what came back from that
+RES_E:  DEFS    NVEC                    ; the error byte each round trip left

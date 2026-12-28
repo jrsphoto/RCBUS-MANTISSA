@@ -1,0 +1,232 @@
+; ============================================================================
+; mandel_iter.z80 - time and check the Mandelbrot inner loop on the FPU
+; ============================================================================
+; Runs the register-resident Mandelbrot iteration against the MC68882 model
+; in ticks: everything stays in FP0-FP7 and the only operand traffic is the
+; two coordinates, loaded once.
+;
+; Build and run: ../build.sh mandel
+;
+; It does two things. It checks the command words are right, by running four
+; iterations at c = -0.5 + 0.5i and leaving zr and zi where the script can
+; compare them against the IEEE-754 doubles the same arithmetic gives. And it
+; gives a cycle count, which the script turns into a per-iteration figure by
+; assembling at two iteration counts and taking the difference, so the setup
+; and the readback fall out of the answer.
+;
+; NITER comes from the assembler command line (-DNITER=n), and FASTSEQ
+; chooses which driver path the command words go out through.
+;
+; Caveat on the timing: the model answers every command immediately, so this
+; is the Z180 side of the cost only. That happens to be the side that matters
+; here, since the FPU finishes an extended multiply in about 2.8 us and the
+; Z180 takes far longer than that to come back and ask, but it is not the
+; whole picture.
+; ============================================================================
+
+IFNDEF LOOPORD
+LOOPORD         EQU     0               ; 0 no escape test, 1 split run,
+ENDIF                                   ; 2 one run with the compare last
+
+        ORG     0100h
+        INCLUDE "mc68882.z80"
+
+T_START:
+        LD      SP, 0FF00h
+        DI
+        CALL    FPU_INIT
+        JP      C, T_DONE
+        CALL    FPU_LOCK_GET            ; one lock for the whole pixel
+        JP      C, T_DONE
+
+        LD      DE, 05500h              ; FMOVE.D <ea>,FP2
+        CALL    FPU_SEND_CMD
+        JP      C, T_UNLOCK
+        LD      HL, VAL_CR
+        CALL    FPU_WRITE_DOUBLE
+        JP      C, T_UNLOCK
+        CALL    FPU_WAIT_IDLE
+
+        LD      DE, 05580h              ; FMOVE.D <ea>,FP3
+        CALL    FPU_SEND_CMD
+        JP      C, T_UNLOCK
+        LD      HL, VAL_CI
+        CALL    FPU_WRITE_DOUBLE
+        JP      C, T_UNLOCK
+        CALL    FPU_WAIT_IDLE
+
+        LD      HL, SETUP               ; zero fp0/fp1, build 4.0 in fp6
+        LD      B, 5
+        CALL    T_RUN
+        JP      C, T_UNLOCK
+
+        LD      C, NITER
+T_ITER: PUSH    BC
+IF LOOPORD = 1
+; Split the run: words 1-6 take it as far as the magnitude, the escape test
+; reads the condition codes before anything overwrites them, then words 7-13
+; finish the iteration.
+        LD      HL, LOOPCMD
+        LD      B, 6
+        CALL    T_RUN
+        JR      C, T_ITER_OUT
+        LD      L, PRED_OGT             ; is the magnitude above 4.0?
+        CALL    FPU_TEST_COND_I
+        JR      C, T_ITER_OUT
+        LD      (T_ESCAPE), A
+        LD      HL, LOOPCMD + 12
+        LD      B, 7
+        CALL    T_RUN
+ELSE
+IF LOOPORD = 2
+; One run with the compare last. LOOPCMD below is reordered for this: the new
+; real part is built in fp7, which nothing else uses, so fp4 still holds the
+; magnitude when the thirteenth word compares it. Still thirteen words.
+        LD      HL, LOOPCMD
+        LD      B, 13
+        CALL    T_RUN
+        JR      C, T_ITER_OUT
+        LD      L, PRED_OGT
+        CALL    FPU_TEST_COND_I
+        JR      C, T_ITER_OUT
+        LD      (T_ESCAPE), A
+ELSE
+        LD      HL, LOOPCMD
+        LD      B, 13
+        CALL    T_RUN
+ENDIF
+ENDIF
+T_ITER_OUT:
+        POP     BC
+        JP      C, T_UNLOCK
+        DEC     C
+        JR      NZ, T_ITER
+
+        LD      HL, OUT_ZR              ; read zr and zi back out
+        CALL    FPU_STORE_FP0_I
+        JP      C, T_UNLOCK
+        LD      HL, OUT_ZI
+        CALL    FPU_STORE_FP1_I
+T_UNLOCK:
+        PUSH    AF
+        CALL    FPU_LOCK_PUT
+        POP     AF
+T_DONE: LD      (R_A), A
+        LD      A, 0
+        ADC     A, 0
+        LD      (R_CY), A
+T_END:  HALT
+
+; T_RUN: send B command words from (HL), two bytes each, MSB first.
+;
+; With -DFASTSEQ=1 this is the driver's fixed-sequence path (decision D4);
+; without it, the general path, one FPU_SEND_CMD a word. Both are measured
+; by ../build.sh mandel so the difference is the thing being reported, not
+; an estimate of it.
+IF FASTSEQ = 2
+; FASTSEQ=2 is not a driver path and is here only to put a number on the one
+; shortcut the driver deliberately leaves out: reading just the upper byte of
+; the Response CIR. That byte alone is enough to decide whether a command may
+; be written, because come-again clear with a null primitive means nothing is
+; held and no dialog is open. What it assumes is that the FPU does not mind
+; the lower byte going unread in an 8-bit interface, which is the one thing
+; the device model flags as its own reading of the manual rather than a
+; quotation from it. Measured here so the choice can be made on evidence once
+; the real chip is in the socket.
+T_RUN:  IN      A, (FPU_RESP_H)
+        AND     0FEh
+        CP      008h
+        JR      NZ, T_RUN_SLOW
+        LD      A, (HL)
+        OUT     (FPU_CMD_H), A
+        INC     HL
+        LD      A, (HL)
+        OUT     (FPU_CMD_L), A
+        INC     HL
+        DJNZ    T_RUN
+        XOR     A
+        RET
+T_RUN_SLOW:
+        LD      A, (HL)
+        LD      D, A
+        INC     HL
+        LD      A, (HL)
+        LD      E, A
+        INC     HL
+        PUSH    HL
+        PUSH    BC
+        CALL    FPU_SEND_CMD
+        POP     BC
+        POP     HL
+        RET     C
+        DJNZ    T_RUN
+        XOR     A
+        RET
+ELSE
+IF FASTSEQ
+T_RUN:  JP      FPU_SEQ_RR_I
+ELSE
+T_RUN:  LD      D, (HL)
+        INC     HL
+        LD      E, (HL)
+        INC     HL
+        PUSH    HL
+        PUSH    BC
+        CALL    FPU_SEND_CMD
+        POP     BC
+        POP     HL
+        RET     C
+        DJNZ    T_RUN
+        RET
+ENDIF
+ENDIF
+
+SETUP:  DEFB    05Ch,00Fh               ; FMOVECR 0.0 -> fp0
+        DEFB    05Ch,08Fh               ; FMOVECR 0.0 -> fp1
+        DEFB    05Fh,032h               ; FMOVECR 1.0 -> fp6
+        DEFB    01Bh,022h               ; fp6 = fp6 + fp6  (2.0)
+        DEFB    01Bh,022h               ; fp6 = fp6 + fp6  (4.0)
+
+IF LOOPORD = 2
+; The compare moved to the end. fp7 was unused, so the new real part is built
+; there and fp4 is left holding the magnitude all the way to word thirteen.
+; Still thirteen words: what used to be two subtracts from fp4 is now one
+; copy and one subtract into fp7.
+LOOPCMD:
+        DEFB    002h,000h               ; fmove.x fp0,fp4   fp4 = zr
+        DEFB    012h,023h               ; fmul.x  fp4,fp4   fp4 = zr squared
+        DEFB    006h,080h               ; fmove.x fp1,fp5   fp5 = zi
+        DEFB    016h,0A3h               ; fmul.x  fp5,fp5   fp5 = zi squared
+        DEFB    013h,080h               ; fmove.x fp4,fp7   fp7 = zr squared
+        DEFB    017h,0A8h               ; fsub.x  fp5,fp7   fp7 = zr sq - zi sq
+        DEFB    016h,022h               ; fadd.x  fp5,fp4   fp4 = the magnitude
+        DEFB    00Bh,0A2h               ; fadd.x  fp2,fp7   fp7 = zr_new
+        DEFB    000h,0A3h               ; fmul.x  fp0,fp1   fp1 = zr*zi
+        DEFB    004h,0A2h               ; fadd.x  fp1,fp1   fp1 = 2*zr*zi
+        DEFB    00Ch,0A2h               ; fadd.x  fp3,fp1   fp1 = zi_new
+        DEFB    01Ch,000h               ; fmove.x fp7,fp0   fp0 = zr_new
+        DEFB    01Ah,038h               ; fcmp.x  fp6,fp4   the magnitude, last
+ELSE
+LOOPCMD:
+        DEFB    002h,000h               ; fmove.x fp0,fp4
+        DEFB    012h,023h               ; fmul.x  fp4,fp4
+        DEFB    006h,080h               ; fmove.x fp1,fp5
+        DEFB    016h,0A3h               ; fmul.x  fp5,fp5
+        DEFB    016h,022h               ; fadd.x  fp5,fp4
+        DEFB    01Ah,038h               ; fcmp.x  fp6,fp4
+        DEFB    000h,0A3h               ; fmul.x  fp0,fp1
+        DEFB    004h,0A2h               ; fadd.x  fp1,fp1
+        DEFB    00Ch,0A2h               ; fadd.x  fp3,fp1
+        DEFB    016h,028h               ; fsub.x  fp5,fp4
+        DEFB    016h,028h               ; fsub.x  fp5,fp4
+        DEFB    00Ah,022h               ; fadd.x  fp2,fp4
+        DEFB    010h,000h               ; fmove.x fp4,fp0
+ENDIF
+
+VAL_CR: DEFB    000h,000h,000h,000h,000h,000h,0E0h,0BFh   ; -0.5
+VAL_CI: DEFB    000h,000h,000h,000h,000h,000h,0E0h,03Fh   ;  0.5
+T_ESCAPE:   DEFS    1               ; the last escape answer, 1 = escaped
+OUT_ZR: DEFS    8
+OUT_ZI: DEFS    8
+R_A:    DEFS    1
+R_CY:   DEFS    1

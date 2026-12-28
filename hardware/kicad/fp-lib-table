@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "rcbus-fpu")(type "KiCad")(uri "${KIPRJMOD}/rcbus-fpu.pretty")(options "")(descr "Project parts for the MC68882 FPU card"))
+)

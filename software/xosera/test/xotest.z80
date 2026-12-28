@@ -1,0 +1,938 @@
+; ============================================================================
+; xotest.z80 - bring-up test for the Xosera access layer
+; ============================================================================
+; Runs the library against a card and reports in registers:
+;
+;   A = 0   every test passed
+;   A = 1   XO_SET_BASE refused the base                   (E = error code)
+;   A = 2   XO_INIT found no card, or stuck bits           (E = error code)
+;   A = 3   a call reported an error                       (E = error code)
+;   A = 4   a value came back wrong          (D = got high, E = got low,
+;                                             B = want high, C = want low)
+;
+; The byte at XO_TEST says which test it was, and ../build.sh reads it out
+; of the RAM dump and names it.
+;
+; One thing this cannot prove on its own: a round trip through the card
+; passes even if the library has the two bytes of every register the wrong
+; way round, because it would read them back the same way. Under the
+; simulator ../build.sh checks the model's own VRAM dump, which holds words
+; the way the card holds them, and that does settle it. On real hardware
+; what settles it is test 9: the palette entry written there is black if
+; the byte order is right and bright green if it is reversed.
+; ============================================================================
+
+        ORG     0100h
+
+        INCLUDE "xosera.z80"
+
+IFNDEF TESTBASE
+TESTBASE        EQU     0A0h
+ENDIF
+
+XO_TEST_START:
+        LD      A, 1
+        LD      (XO_TEST), A
+        LD      A, TESTBASE
+        CALL    XO_SET_BASE
+        JP      C, XO_E_BASE
+
+        LD      A, 2
+        LD      (XO_TEST), A
+        CALL    XO_INIT
+        JP      C, XO_E_INIT
+
+; --- 3. the plain registers, through the computed-port path -----------------
+; XM_WR_ADDR and XM_RD_ADDR are read/write with no side effect on a write,
+; so they are the safe ones to round trip. XO_REG_WR and XO_REG_RD take the
+; register number at run time, which is the one path that does not use a
+; patched port.
+        LD      A, 3
+        LD      (XO_TEST), A
+        LD      DE, 01234h
+        LD      A, XM_WR_ADDR
+        CALL    XO_REG_WR
+        JP      C, XO_E_CALL
+        LD      A, XM_WR_ADDR
+        CALL    XO_REG_RD
+        JP      C, XO_E_CALL
+        LD      BC, 01234h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+        LD      A, 4
+        LD      (XO_TEST), A
+        LD      DE, 0FEDCh
+        LD      A, XM_RD_ADDR
+        CALL    XO_REG_WR
+        JP      C, XO_E_CALL
+        LD      A, XM_RD_ADDR
+        CALL    XO_REG_RD
+        JP      C, XO_E_CALL
+        LD      BC, 0FEDCh
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 5. VRAM: three words out and back, and the address auto-increment ------
+        LD      A, 5
+        LD      (XO_TEST), A
+        LD      HL, 01000h              ; write from VRAM word $1000
+        LD      DE, 00001h              ; one word at a time
+        CALL    XO_VRAM_SETW
+        JP      C, XO_E_CALL
+        LD      DE, 01122h
+        CALL    XO_VRAM_WR
+        JP      C, XO_E_CALL
+        LD      DE, 03344h
+        CALL    XO_VRAM_WR
+        JP      C, XO_E_CALL
+        LD      DE, 05566h
+        CALL    XO_VRAM_WR
+        JP      C, XO_E_CALL
+
+        LD      HL, 01000h
+        LD      DE, 00001h
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 01122h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 03344h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 05566h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; The write address should have moved on by three words of its own accord.
+        LD      A, 6
+        LD      (XO_TEST), A
+        LD      A, XM_WR_ADDR
+        CALL    XO_REG_RD
+        JP      C, XO_E_CALL
+        LD      BC, 01003h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 7. a fill, and the word just past it -----------------------------------
+        LD      A, 7
+        LD      (XO_TEST), A
+        LD      HL, 02000h
+        LD      DE, 00001h
+        CALL    XO_VRAM_SETW
+        JP      C, XO_E_CALL
+        LD      BC, 00010h              ; sixteen words
+        LD      DE, 0BEEFh
+        CALL    XO_VRAM_FILL
+        JP      C, XO_E_CALL
+
+        LD      HL, 0200Fh              ; the last word of the fill
+        LD      DE, 00001h
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 0BEEFh
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        CALL    XO_VRAM_RD              ; one past it: must be untouched
+        JP      C, XO_E_CALL
+        LD      BC, 00000h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 8. streaming a block from RAM ------------------------------------------
+        LD      A, 8
+        LD      (XO_TEST), A
+        LD      HL, 03000h
+        LD      DE, 00001h
+        CALL    XO_VRAM_SETW
+        JP      C, XO_E_CALL
+        LD      HL, BLOCK_SRC
+        LD      BC, 00004h
+        CALL    XO_VRAM_BLOCK
+        JP      C, XO_E_CALL
+
+        LD      HL, 03000h
+        LD      DE, 00001h
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        LD      IX, BLOCK_SRC
+        LD      A, 4
+XO_BLK_LOOP:
+        PUSH    AF
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      B, (IX+0)
+        LD      C, (IX+1)
+        INC     IX
+        INC     IX
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        POP     AF
+        DEC     A
+        JR      NZ, XO_BLK_LOOP
+
+; --- 9. the extended registers and the palette ------------------------------
+; XR_COLOR_A_ADDR entry 0 is the border and background colour. Writing it
+; black is both a round trip and, on real hardware, the byte order test:
+; $0000 written the wrong way round is still $0000, so entry 1 gets $0F00,
+; which is black if the halves land where they should and bright green if
+; they are swapped.
+        LD      A, 9
+        LD      (XO_TEST), A
+        LD      HL, XR_PA_LINE_LEN
+        LD      DE, 000A0h              ; 160 words, a 320 pixel 8bpp line
+        CALL    XO_XR_WR
+        JP      C, XO_E_CALL
+        LD      HL, XR_PA_LINE_LEN
+        CALL    XO_XR_RD
+        JP      C, XO_E_CALL
+        LD      BC, 000A0h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+        LD      A, 10
+        LD      (XO_TEST), A
+        LD      HL, XR_COLOR_A_ADDR
+        LD      IX, PAL_SRC
+        LD      BC, 00004h
+        CALL    XO_XR_BLOCK
+        JP      C, XO_E_CALL
+
+        LD      HL, XR_COLOR_A_ADDR
+        LD      IX, PAL_SRC
+        LD      A, 4
+XO_PAL_LOOP:
+        PUSH    AF
+        PUSH    HL
+        CALL    XO_XR_RD
+        JP      C, XO_E_CALL
+        LD      B, (IX+0)
+        LD      C, (IX+1)
+        INC     IX
+        INC     IX
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        POP     HL
+        INC     HL
+        POP     AF
+        DEC     A
+        JR      NZ, XO_PAL_LOOP
+
+; --- 11. the timer actually counts ------------------------------------------
+; Read it, burn a known amount of time, read it again. The inner loop is
+; about 46,000 T-states, which at 18.432 MHz is 2.5 ms, so the tenth of a
+; millisecond timer must have moved. Only that it moved is checked, because
+; how far depends on the clock.
+        LD      A, 11
+        LD      (XO_TEST), A
+        CALL    XO_TIMER
+        JP      C, XO_E_CALL
+        PUSH    HL
+        LD      BC, 00000h              ; 65536 turns of a seven T-state loop
+XO_DELAY:
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, XO_DELAY
+        CALL    XO_TIMER
+        JP      C, XO_E_CALL
+        POP     DE                      ; the earlier reading
+        LD      A, H
+        CP      D
+        JR      NZ, XO_TIME_OK
+        LD      A, L
+        CP      E
+        JR      NZ, XO_TIME_OK
+        LD      D, H                    ; identical: report what came back
+        LD      E, L
+        LD      BC, 0FFFFh              ; "wanted: anything else"
+        LD      A, 4
+        RET
+XO_TIME_OK:
+
+; --- 12. waiting for vertical blank comes back ------------------------------
+        LD      A, 12
+        LD      (XO_TEST), A
+        CALL    XO_WAIT_VBLANK
+        JP      C, XO_E_CALL
+
+
+; --- 13. XO_MODE_SET puts the right word in PA_GFX_CTRL ---------------------
+; 8bpp bitmap at 2x across and 2x down: bit 6 bitmap, bits 4-5 = 2 for 8bpp,
+; bits 2-3 = 1 for 2x across, bits 0-1 = 1 for 2x down. That is $0065. The
+; model reports MONRES = 0, so it is standing in for a 640x480 bitstream and
+; the width should come out 320.
+        LD      A, 13
+        LD      (XO_TEST), A
+        LD      A, XO_MODE_8BPP
+        CALL    XO_MODE_SET
+        JP      C, XO_E_CALL
+        LD      HL, XR_PA_GFX_CTRL
+        CALL    XO_XR_RD
+        JP      C, XO_E_CALL
+        LD      BC, 00065h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 14. and describes what it set ------------------------------------------
+        LD      A, 14
+        LD      (XO_TEST), A
+        LD      DE, (XO_MODE_W)
+        LD      BC, 320
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        LD      DE, (XO_MODE_H)
+        LD      BC, 240
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        LD      DE, (XO_MODE_LLEN)      ; 320 pixels, two to a word
+        LD      BC, 160
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        LD      HL, XR_PA_LINE_LEN      ; and the card was told the same
+        CALL    XO_XR_RD
+        JP      C, XO_E_CALL
+        LD      BC, 160
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        LD      A, (XO_MODE_BPP)
+        CP      8
+        JP      NZ, XO_E_VAL
+
+; --- 15. the double-buffered 4bpp mode --------------------------------------
+; 80 words a row, and buffer 1 one whole frame above buffer 0: 80 x 240.
+; Both sit above XO_DRAW_BASE, which is where a picture starts so that it
+; does not land on the console's text map at word 0. These are written as
+; the base plus an offset rather than as numbers, so that moving the base
+; does not need the expected values here changed by hand.
+        LD      A, 15
+        LD      (XO_TEST), A
+        LD      A, XO_MODE_4BPP2
+        CALL    XO_MODE_SET
+        JP      C, XO_E_CALL
+        LD      DE, (XO_MODE_LLEN)
+        LD      BC, 80
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        LD      DE, (XO_MODE_BUF1)
+        LD      BC, XO_DRAW_BASE + 19200
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        LD      HL, XR_PA_GFX_CTRL
+        CALL    XO_XR_RD
+        JP      C, XO_E_CALL
+        LD      BC, 00055h              ; bits 4-5 = 1 for 4bpp
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 16. a mode it does not have is refused ---------------------------------
+        LD      A, 16
+        LD      (XO_TEST), A
+        LD      A, 002h
+        CALL    XO_MODE_SET
+        JR      C, XO_MODE_REFUSED
+        LD      A, 4                    ; it accepted one it should not have
+        RET
+XO_MODE_REFUSED:
+        CP      XO_ERR_MODE
+        JP      NZ, XO_E_VAL
+
+; --- 17. XO_ROW_AT lands on the right word ----------------------------------
+; Still in 4bpp, so a row is 80 words. Row 3 of buffer 0 is 240 words in.
+        LD      A, 17
+        LD      (XO_TEST), A
+        XOR     A
+        CALL    XO_DRAW_TO
+        JP      C, XO_E_CALL
+        LD      DE, 3
+        CALL    XO_ROW_AT
+        JP      C, XO_E_CALL
+        CALL    XO_WRADDR_GET
+        JP      C, XO_E_CALL
+        LD      BC, XO_DRAW_BASE + 240
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 18. and in the other buffer, one frame further up ----------------------
+        LD      A, 18
+        LD      (XO_TEST), A
+        LD      A, 1
+        CALL    XO_DRAW_TO
+        JP      C, XO_E_CALL
+        LD      DE, 3
+        CALL    XO_ROW_AT
+        JP      C, XO_E_CALL
+        CALL    XO_WRADDR_GET
+        JP      C, XO_E_CALL
+        LD      BC, XO_DRAW_BASE + 19440 ; a frame up, then three rows
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 19. XO_FLIP swaps which buffer is shown and which is drawn -------------
+; Buffer 1 was being drawn into, so a flip shows buffer 1 and draws into 0.
+        LD      A, 19
+        LD      (XO_TEST), A
+        CALL    XO_FLIP
+        JP      C, XO_E_CALL
+        LD      HL, XR_PA_DISP_ADDR
+        CALL    XO_XR_RD
+        JP      C, XO_E_CALL
+        LD      BC, XO_DRAW_BASE + 19200
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        LD      A, (XO_MODE_DRAW)
+        OR      A
+        JP      NZ, XO_E_VAL
+
+; --- 20. XO_ROW_BLIT puts a whole row where XO_ROW_AT would have ------------
+; Drawing into buffer 0 again after the flip, so row 2 is 160 words in.
+; Only the first two words are checked; the point is the address, and the
+; block writer itself is already test 8.
+        LD      A, 20
+        LD      (XO_TEST), A
+        LD      DE, 2
+        LD      HL, ROW_SRC
+        CALL    XO_ROW_BLIT
+        JP      C, XO_E_CALL
+        LD      HL, XO_DRAW_BASE + 160
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 0BEEFh
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 0CAFEh
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+
+; --- 21. XO_TEXT_ON sets playfield B up as an 8x16 overlay ------------------
+; Tilebase 0 is the ST 8x16 font the card already holds, tilemap in VRAM,
+; 16 lines a tile: $000F. The model reports MONRES = 0, so 80 columns.
+        LD      A, 21
+        LD      (XO_TEST), A
+        LD      HL, 0                   ; 0 means XO_TEXT_VRAM
+        CALL    XO_TEXT_ON
+        JP      C, XO_E_CALL
+        LD      HL, XR_PB_TILE_CTRL
+        CALL    XO_XR_RD
+        JP      C, XO_E_CALL
+        LD      BC, 0000Fh              ; the literal, not XO_TILE_8X16: comparing
+        CALL    XO_CMP                  ; a constant against itself proves nothing
+        JP      C, XO_E_VAL
+        LD      HL, XR_PB_LINE_LEN
+        CALL    XO_XR_RD
+        JP      C, XO_E_CALL
+        LD      BC, 80
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        LD      HL, XR_PB_DISP_ADDR
+        CALL    XO_XR_RD
+        JP      C, XO_E_CALL
+        LD      BC, 0EA60h              ; the literal, for the same reason
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        LD      DE, (XO_TEXT_ROWS)
+        LD      BC, 30
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 22. XO_TEXT_AT lands on the right word ---------------------------------
+; Row 2, column 3 of an 80 column overlay: 60,000 + 2*80 + 3.
+        LD      A, 22
+        LD      (XO_TEST), A
+        LD      D, 2
+        LD      E, 3
+        CALL    XO_TEXT_AT
+        JP      C, XO_E_CALL
+        CALL    XO_WRADDR_GET
+        JP      C, XO_E_CALL
+        LD      BC, 60163
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 23. XO_TEXT_STR writes glyph and colour together -----------------------
+; Background 1, foreground 14, then "Hi": $1E48 then $1E69.
+        LD      A, 23
+        LD      (XO_TEST), A
+        LD      A, 01Eh
+        CALL    XO_TEXT_COLOUR
+        JP      C, XO_E_CALL
+        LD      HL, TXT_SRC
+        CALL    XO_TEXT_STR
+        JP      C, XO_E_CALL
+        LD      HL, 60163
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 01E48h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 01E69h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 24. XO_TEXT_ON leaves no one else's text behind ------------------------
+; Write a word the overlay would never write, turn the overlay on again, and
+; it must be gone: $0020, a space in both colours 0.
+        LD      A, 24
+        LD      (XO_TEST), A
+        LD      HL, XO_TEXT_VRAM + 7
+        LD      DE, 1
+        CALL    XO_VRAM_SETW
+        JP      C, XO_E_CALL
+        LD      DE, 0BEEFh
+        CALL    XO_VRAM_WR
+        JP      C, XO_E_CALL
+        LD      HL, 0
+        CALL    XO_TEXT_ON
+        JP      C, XO_E_CALL
+        LD      HL, XO_TEXT_VRAM + 7
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 00020h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 25. XO_TEXT_OFF blanks playfield B -------------------------------------
+        LD      A, 25
+        LD      (XO_TEST), A
+        CALL    XO_TEXT_OFF
+        JP      C, XO_E_CALL
+        LD      HL, XR_PB_GFX_CTRL
+        CALL    XO_XR_RD
+        JP      C, XO_E_CALL
+        LD      BC, 00080h              ; the literal, for the same reason
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 26. the card reports whether it has a blitter ---------------------------
+; On the model this is always 1. On a real card it is the answer to a real
+; question: the blitter is a build-time option in the gateware, so a card can
+; pass every other test here and still not have one. A fail on this line on
+; hardware is not a driver bug, it is the card telling you its bitstream was
+; built without it.
+        LD      A, 26
+        LD      (XO_TEST), A
+        CALL    XO_HAS_BLIT
+        JP      C, XO_E_CALL
+        LD      E, A
+        LD      D, 0
+        LD      BC, 1
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 27. XO_PIXEL puts a pixel where the card says it should ----------------
+; The whole point of pixel addressing is that the Z180 does no arithmetic:
+; the card works out base + y * width + x / 4 and the nibble mask itself. So
+; this checks the card's arithmetic, not ours. 4bpp, so four pixels a word:
+; x = 7 is word 1, nibble 3 counting from the top.
+        LD      A, 27
+        LD      (XO_TEST), A
+        LD      A, XO_MODE_4BPP2
+        CALL    XO_MODE_SET
+        JP      C, XO_E_CALL
+        LD      A, 1                    ; buffer 1, which also proves that
+        CALL    XO_DRAW_TO              ; XO_PIXEL_ON picks up the change:
+        CALL    XO_PIXEL_ON             ; get this wrong and every pixel
+                                        ; lands in the buffer on screen
+        JP      C, XO_E_CALL
+        LD      DE, 0
+        CALL    XO_CLEAR                ; a known background to write into
+        JP      C, XO_E_CALL
+        LD      HL, 7                   ; x
+        LD      DE, 3                   ; y
+        LD      A, 00Ah
+        CALL    XO_PIXEL
+        JP      C, XO_E_CALL
+        ; read back the word it should have landed in
+        LD      HL, (XO_MODE_LLEN)
+        LD      DE, 3
+        CALL    XO_MUL16                ; HL = 3 rows down
+        LD      DE, 1                   ; + word 1, since 7 / 4 = 1
+        ADD     HL, DE
+        LD      DE, (XO_MODE_BUF1)      ; relative to the buffer being drawn
+        ADD     HL, DE
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 0000Ah              ; x = 7 is 7 mod 4 = 3, which the card
+                                        ; masks to the LOW nibble: pixels run
+                                        ; high nibble to low across a word
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 28. and the other three nibbles of a word -------------------------------
+; A pixel routine that works for one alignment and not the others is the
+; classic way to lose three quarters of a picture, so each case is checked.
+        LD      A, 28
+        LD      (XO_TEST), A
+        LD      DE, 0
+        CALL    XO_CLEAR
+        JP      C, XO_E_CALL
+        LD      HL, 4                   ; x = 4, 5, 6, 7 share one word
+        LD      DE, 5
+        LD      A, 1
+        CALL    XO_PIXEL
+        LD      HL, 5
+        LD      DE, 5
+        LD      A, 2
+        CALL    XO_PIXEL
+        LD      HL, 6
+        LD      DE, 5
+        LD      A, 3
+        CALL    XO_PIXEL
+        LD      HL, 7
+        LD      DE, 5
+        LD      A, 4
+        CALL    XO_PIXEL
+        JP      C, XO_E_CALL
+        LD      HL, (XO_MODE_LLEN)
+        LD      DE, 5
+        CALL    XO_MUL16
+        LD      DE, 1
+        ADD     HL, DE
+        LD      DE, (XO_MODE_BUF1)
+        ADD     HL, DE
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 01234h              ; four pixels, in order, one word
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 29. XO_BLIT_FILL fills the buffer being drawn into ----------------------
+        LD      A, 29
+        LD      (XO_TEST), A
+        LD      A, 5
+        CALL    XO_BLIT_FILL
+        JP      C, XO_E_CALL
+        CALL    XO_BLIT_WAIT
+        LD      HL, (XO_MODE_BUF1)      ; the first word of the buffer
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 05555h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 30. the fill reached the last word too ---------------------------------
+; A blit that sets the first word and stops is the easy mistake: the line and
+; word counts are both "minus one" on this card, so an off-by-one leaves the
+; last row or the last column untouched and the picture looks almost right.
+        LD      A, 30
+        LD      (XO_TEST), A
+        LD      HL, (XO_MODE_LLEN)
+        LD      DE, (XO_MODE_H)
+        CALL    XO_MUL16                ; the whole buffer, in words
+        DEC     HL                      ; the last one
+        LD      DE, (XO_MODE_BUF1)
+        ADD     HL, DE
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 05555h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 31. the library gives interrupts back ----------------------------------
+; XO_ENTER_CRIT reports in A whether interrupts were on, and XO_EXIT_CRIT
+; needs that value back to decide whether to switch them on again. A routine
+; that clobbers A in between leaves them off for good, and the machine then
+; prints but cannot be typed at, because serial receive is driven by an
+; interrupt and console output is not. That is not a theory: XO_PIXEL_ON did
+; exactly this and wedged the author's system twice.
+;
+; Nothing else here would catch it. Every test above passes with interrupts
+; off, because the library works either way; it is the rest of the machine
+; that stops.
+        LD      A, 31
+        LD      (XO_TEST), A
+        EI
+        CALL    XO_PIXEL_ON
+        JP      C, XO_E_CALL
+        LD      A, I                    ; P/V := IFF2
+        JP      PE, T31_OK              ; still on, as it was
+        DI
+        LD      DE, 0                   ; off: the guard was not given back
+        LD      BC, 1
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+T31_OK:
+        DI
+
+; --- 32. a pixel must not leave the write mask set --------------------------
+; XO_PIXEL gets the card to work out which nibble of which word the pixel
+; lands in, and the card does that by setting the VRAM write mask. The mask
+; is not per-pixel state: it stays set, and every ordinary VRAM write after
+; it then lands in one nibble and loses the other three.
+;
+; That is how the rotating cube came out with its text overlay missing but
+; its frame counter present: the tilemap words were being written a nibble at
+; a time depending on where the last pixel happened to be.
+        LD      A, 32
+        LD      (XO_TEST), A
+        LD      HL, 4                   ; x mod 4 = 0, so the card sets the
+        LD      DE, 9                   ; mask to the top nibble only
+        LD      A, 00Ch
+        CALL    XO_PIXEL
+        JP      C, XO_E_CALL
+        ; now an ordinary write of a full word, somewhere harmless
+        LD      HL, 03000h
+        LD      DE, 1
+        CALL    XO_VRAM_SETW
+        JP      C, XO_E_CALL
+        LD      DE, 0BEEFh
+        CALL    XO_VRAM_WR
+        JP      C, XO_E_CALL
+        LD      HL, 03000h
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 0BEEFh              ; all four nibbles, not just one
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 33. XO_SPAN fills exactly the pixels asked for -------------------------
+; A span whose ends fall inside a word is the normal case at 4bpp, and the
+; blitter's first and last word masks are what make it work. This asks for
+; x = 5 to 10 on row 2, which starts in the middle of word 1 and ends in the
+; middle of word 2, and checks all three words: the one before must be
+; untouched, the two the span covers must hold the colour in the right
+; nibbles and nothing else.
+        LD      A, 33
+        LD      (XO_TEST), A
+        LD      DE, 0
+        CALL    XO_CLEAR
+        JP      C, XO_E_CALL
+        CALL    XO_SPAN_SETUP
+        JP      C, XO_E_CALL
+        LD      A, 00Dh                 ; colour
+        CALL    XO_SPAN_COLOUR
+        JP      C, XO_E_CALL
+        LD      HL, 5                   ; x0
+        LD      DE, 10                  ; x1
+        LD      B, 2                    ; row
+        CALL    XO_SPAN
+        JP      C, XO_E_CALL
+        CALL    XO_BLIT_WAIT
+        LD      HL, (XO_MODE_LLEN)
+        LD      DE, 2
+        CALL    XO_MUL16
+        LD      DE, (XO_MODE_BUF1)
+        ADD     HL, DE
+        LD      (T33_ROW), HL
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        CALL    XO_VRAM_RD              ; word 0: x = 0 to 3, all before it
+        JP      C, XO_E_CALL
+        LD      BC, 00000h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        CALL    XO_VRAM_RD              ; word 1: x = 4,5,6,7, span from 5
+        JP      C, XO_E_CALL
+        LD      BC, 00DDDh
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+        CALL    XO_VRAM_RD              ; word 2: x = 8,9,10,11, span to 10
+        JP      C, XO_E_CALL
+        LD      BC, 0DDD0h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 34. a span inside a single word ----------------------------------------
+; Here the first and last word are the same one, so the card has to apply
+; both masks to it. x = 9 to 10 is the middle two pixels of word 2 and must
+; leave the pixels either side of them alone.
+        LD      A, 34
+        LD      (XO_TEST), A
+        LD      DE, 0
+        CALL    XO_CLEAR
+        JP      C, XO_E_CALL
+        CALL    XO_SPAN_SETUP
+        JP      C, XO_E_CALL
+        LD      A, 006h
+        CALL    XO_SPAN_COLOUR
+        JP      C, XO_E_CALL
+        LD      HL, 9
+        LD      DE, 10
+        LD      B, 2
+        CALL    XO_SPAN
+        JP      C, XO_E_CALL
+        CALL    XO_BLIT_WAIT
+        LD      HL, (T33_ROW)
+        LD      DE, 2
+        ADD     HL, DE
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, XO_E_CALL
+        CALL    XO_VRAM_RD
+        JP      C, XO_E_CALL
+        LD      BC, 00660h
+        CALL    XO_CMP
+        JP      C, XO_E_VAL
+
+; --- 35. a picture never lands on the console's text ------------------------
+; The fault this guards against cost an afternoon. Every demo used to draw
+; from word 0, which is where RomWBW's Xosera driver keeps the console's
+; text map. The picture wrote over the text; putting the display registers
+; back afterwards did not bring it back, because what was lost was the
+; memory and not the settings, so the console returned reading picture as
+; characters and the screen filled with evenly spaced bars.
+;
+; Checked for both modes, and at both ends: the picture must start above
+; everything the console keeps, and its far end must stay below the
+; overlay's text map at XO_TEXT_VRAM. Nothing here reads the card; it is
+; arithmetic on what XO_MODE_SET worked out, which is the thing that was
+; wrong.
+;
+; T35_CONSOLE is written out here as a number rather than taken from
+; XO_DRAW_BASE on purpose. A test that compares the library against its own
+; constant passes whatever that constant says, including 0, which is the
+; value that caused the fault; it was written that way first and proved
+; nothing. This number is what the console needs, read from RomWBW's
+; Source/HBIOS/xosera.asm: the text map starts at word 0 and is 80 words a
+; row, 60 rows in the larger of the driver's two builds. If the driver ever
+; needs more, this is the line to change, and the library's XO_DRAW_BASE
+; with it.
+T35_CONSOLE     EQU     80 * 60
+        LD      A, 35
+        LD      (XO_TEST), A
+        LD      A, XO_MODE_8BPP
+        CALL    T35_ONE
+        JP      C, XO_E_VAL
+        LD      A, XO_MODE_4BPP2
+        CALL    T35_ONE
+        JP      C, XO_E_VAL
+
+        XOR     A                       ; every test passed
+        RET
+
+; T35_ONE - set mode A, then check the whole picture lies in the free space.
+; Exit: CY=1 if it does not, with DE = the address that is wrong and BC the
+;       limit it broke, which is what the A = 4 report prints.
+T35_ONE:
+        CALL    XO_MODE_SET
+        RET     C
+        LD      DE, (XO_MODE_BUF0)      ; buffer 0 clear of the console?
+        LD      BC, T35_CONSOLE
+        CALL    T35_GE
+        RET     C
+        LD      DE, (XO_MODE_BUF1)      ; so is buffer 1, which is higher
+        LD      BC, T35_CONSOLE
+        CALL    T35_GE
+        RET     C
+        LD      HL, (XO_MODE_LLEN)      ; the far end of the higher buffer
+        LD      DE, (XO_MODE_H)
+        CALL    XO_MUL16
+        LD      DE, (XO_MODE_BUF1)
+        ADD     HL, DE
+        EX      DE, HL
+        LD      BC, XO_TEXT_VRAM        ; must stop below the overlay
+        PUSH    DE
+        LD      H, B
+        LD      L, C
+        OR      A
+        SBC     HL, DE                  ; limit - end, wanted positive
+        POP     DE
+        RET     NC
+        SCF
+        RET
+
+; T35_GE - CY=0 if DE is at or above BC, CY=1 if it is below.
+; DE and BC come back untouched, so a failure reports the address that was
+; wrong and the limit it broke, not the difference between them twice.
+T35_GE:
+        PUSH    DE
+        PUSH    BC
+        LD      H, D
+        LD      L, E
+        LD      D, B
+        LD      E, C
+        OR      A
+        SBC     HL, DE                  ; address - limit
+        POP     BC
+        POP     DE
+        RET     NC
+        SCF
+        RET
+
+XO_E_BASE:      LD      E, A
+                LD      A, 1
+                RET
+XO_E_INIT:      LD      E, A
+                LD      A, 2
+                RET
+XO_E_CALL:      LD      E, A
+                LD      A, 3
+                RET
+XO_E_VAL:       LD      A, 4
+                RET
+
+; ============================================================================
+; XO_CMP - compare the 16-bit value in DE against BC.
+; Exit: CY=0 if they match. CY=1 leaves DE as read and BC as wanted, which
+;       is what the A = 4 report shows.
+; ============================================================================
+XO_CMP:
+        LD      A, D
+        CP      B
+        JR      NZ, XO_CMP_BAD
+        LD      A, E
+        CP      C
+        JR      NZ, XO_CMP_BAD
+        OR      A                       ; A = E = C here, so clear carry
+        XOR     A
+        RET
+XO_CMP_BAD:
+        SCF
+        RET
+
+; Four words, high byte first, as XO_VRAM_BLOCK reads them.
+BLOCK_SRC:      DEFB    0DEh,0ADh, 0BEh,0EFh, 0CAh,0FEh, 0BAh,0BEh
+
+; Four palette entries, high byte first: 4 bits each of alpha, red, green,
+; blue. Entry 1 is $0F00, pure green at full intensity, which is the one
+; that shows a swapped byte order on a real monitor.
+PAL_SRC:        DEFB    000h,000h       ; 0: black
+                DEFB    00Fh,000h       ; 1: green
+                DEFB    000h,00Fh       ; 2: blue
+                DEFB    00Fh,0FFh       ; 3: white
+
+XO_TEST:        DEFS    1               ; which test is running
+
+; A whole 4bpp row of source for test 20: 80 words, the first two known.
+TXT_SRC:  DEFB  "Hi", 0
+T33_ROW:  DEFW  0
+ROW_SRC:  DEFB  0BEh, 0EFh, 0CAh, 0FEh
+          DEFS  (80 - 2) * 2

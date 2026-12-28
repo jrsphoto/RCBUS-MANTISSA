@@ -1,0 +1,514 @@
+; ============================================================================
+; xoshow.z80 - put the new mode and overlay on the screen, on real hardware.
+;
+; Draws diagonal colour bands into a 320x240 8bpp bitmap, writes text over it
+; on playfield B, and keeps a running clock on one of those lines. Diagonal
+; bands are the point: a wrong LINE_LEN or a wrong row address skews or tears
+; them, where a flat colour would hide the mistake. The clock is the point of
+; the overlay: text that is written once could be right by luck, where a line
+; rewritten ten times a second for as long as anyone watches could not.
+;
+; It saves every register it is about to change, playfield A's and playfield
+; B's, and puts them all back on exit, then reloads palette A with the values
+; the card powers up with. The first version of this saved only playfield A
+; and one of B's, so B's display address stayed pointing at the tilemap and
+; the overlay text stayed on the screen after the program ended. Restoring
+; some of what you changed is worse than restoring none, because it looks
+; like it worked. Press any key to finish.
+;
+; Built as a CP/M .COM.
+; ============================================================================
+        ORG     0100h
+        JP      START
+
+; Built with -DSIM the console calls go nowhere and the clock stops itself
+; after SIM_STOP tenths of a millisecond, so build.sh can run it under
+; z88dk-ticks and read the clock back off the screen. There is no CP/M
+; there: a call to address 5 runs through the empty page as NOPs into the
+; jump at 0100h and the program starts again.
+IFDEF SIM
+        DEFC    BDOS = SIMRET
+SIM_STOP_HI EQU  1                      ; 70,000 = 7.0 seconds, which is
+SIM_STOP_LO EQU  01170h                 ; past one wrap of the card's timer
+SIMRET: XOR     A                       ; function 6 reports no key waiting
+        RET
+ELSE
+        DEFC    BDOS = 0005h
+ENDIF
+
+TROW    EQU     3                       ; where the clock sits
+TCOL    EQU     2
+TLEN    EQU     34                      ; the whole line, padded
+
+START:
+        LD      (SAVESP), SP
+        CALL    XO_INIT
+        JP      C, NOCARD
+
+        LD      HL, XR_PA_GFX_CTRL      ; keep what the console had
+        CALL    XO_XR_RD
+        LD      (SV_GFX), DE
+        LD      HL, XR_PA_TILE_CTRL
+        CALL    XO_XR_RD
+        LD      (SV_TILE), DE
+        LD      HL, XR_PA_DISP_ADDR
+        CALL    XO_XR_RD
+        LD      (SV_DISP), DE
+        LD      HL, XR_PA_LINE_LEN
+        CALL    XO_XR_RD
+        LD      (SV_LLEN), DE
+        LD      HL, XR_PB_GFX_CTRL
+        CALL    XO_XR_RD
+        LD      (SV_PBGFX), DE
+        LD      HL, XR_PB_TILE_CTRL
+        CALL    XO_XR_RD
+        LD      (SV_PBTILE), DE
+        LD      HL, XR_PB_DISP_ADDR
+        CALL    XO_XR_RD
+        LD      (SV_PBDISP), DE
+        LD      HL, XR_PB_LINE_LEN
+        CALL    XO_XR_RD
+        LD      (SV_PBLLEN), DE
+
+        LD      A, XO_MODE_8BPP
+        CALL    XO_MODE_SET
+        JP      C, FAILED
+
+        LD      HL, XR_COLOR_A_ADDR     ; 256 colours into palette A
+        LD      IX, PAL_SRC
+        LD      BC, 256
+        CALL    XO_XR_BLOCK
+        JP      C, FAILED
+
+        LD      DE, 0                   ; start from a clean buffer
+        CALL    XO_CLEAR
+        JP      C, FAILED
+
+; The row number lives in memory, not in a register: BUILD_ROW uses HL for
+; the buffer and XO_ROW_BLIT wants HL for the source, so anything kept in a
+; register here gets trodden on. Rows run 0 to 239, so the high byte stays 0.
+        LD      HL, 0
+        LD      (ROWNO), HL
+DRAW_ROW:
+        LD      A, (ROWNO)              ; the band colour follows the row
+        CALL    BUILD_ROW
+        LD      DE, (ROWNO)
+        LD      HL, ROWBUF
+        CALL    XO_ROW_BLIT
+        JP      C, FAILED
+        LD      HL, (ROWNO)
+        INC     HL
+        LD      (ROWNO), HL
+        LD      A, L
+        CP      240
+        JR      C, DRAW_ROW
+
+        LD      HL, 0                   ; the overlay, at its default address
+        CALL    XO_TEXT_ON
+        JP      C, FAILED
+        LD      A, 00Fh                 ; white on transparent
+        CALL    XO_TEXT_COLOUR
+        LD      D, 1
+        LD      E, 2
+        CALL    XO_TEXT_AT
+        JP      C, FAILED
+        LD      HL, MSG1
+        CALL    XO_TEXT_STR
+        JP      C, FAILED
+        LD      D, 28
+        LD      E, 2
+        CALL    XO_TEXT_AT
+        LD      HL, MSG2
+        CALL    XO_TEXT_STR
+
+        CALL    TICK_FIRST              ; start the clock
+        LD      DE, MSG_WAIT            ; tell the serial console what to do
+        LD      C, 9
+        CALL    BDOS
+
+; Any key finishes. Function 6 rather than function 1 for the same reason as
+; everywhere else here: function 1 warm boots on Ctrl-C, and this sits
+; immediately before the code that puts the console back.
+WAITKEY:
+        CALL    TICK
+IFDEF SIM
+        LD      HL, (ELAPSED + 2)       ; long enough, and past a wrap
+        LD      DE, SIM_STOP_HI
+        OR      A
+        SBC     HL, DE
+        JR      C, WK_KEY
+        JR      NZ, SIM_DONE
+        LD      HL, (ELAPSED)
+        LD      DE, SIM_STOP_LO
+        OR      A
+        SBC     HL, DE
+        JR      NC, SIM_DONE
+WK_KEY:
+ENDIF
+        LD      E, 0FFh
+        LD      C, 6
+        CALL    BDOS
+        OR      A
+        JR      Z, WAITKEY
+
+IFDEF SIM
+; Stop with the screen as it was drawn: the restore below blanks playfield B
+; and the dump is what the checker reads the clock out of.
+SIM_DONE:
+        CALL    TICK_ADD                ; the total, current to the instant
+SIM_END:                                ; the run stops. -end is here.
+        LD      SP, (SAVESP)
+        RET
+ENDIF
+
+RESTORE:
+        LD      HL, XR_PB_GFX_CTRL      ; blank B before moving its pointers
+        LD      DE, GFX_BLANK
+        CALL    XO_XR_WR
+        LD      HL, XR_PB_DISP_ADDR
+        LD      DE, (SV_PBDISP)
+        CALL    XO_XR_WR
+        LD      HL, XR_PB_LINE_LEN
+        LD      DE, (SV_PBLLEN)
+        CALL    XO_XR_WR
+        LD      HL, XR_PB_TILE_CTRL
+        LD      DE, (SV_PBTILE)
+        CALL    XO_XR_WR
+        LD      HL, XR_COLOR_A_ADDR     ; and the colours the console expects
+        LD      IX, PAL_DEF
+        LD      BC, 256
+        CALL    XO_XR_BLOCK
+        LD      HL, XR_PB_GFX_CTRL      ; only now let B draw again
+        LD      DE, (SV_PBGFX)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_TILE_CTRL
+        LD      DE, (SV_TILE)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_DISP_ADDR
+        LD      DE, (SV_DISP)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_LINE_LEN
+        LD      DE, (SV_LLEN)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_GFX_CTRL
+        LD      DE, (SV_GFX)
+        CALL    XO_XR_WR
+        LD      DE, MSG_DONE
+        LD      C, 9
+        CALL    BDOS
+        LD      SP, (SAVESP)
+        RET
+
+; ============================================================================
+; The running clock.
+;
+; XM_TIMER counts tenths of a millisecond and wraps every 6.5536 seconds, so
+; a readout that printed it straight would roll over while anyone was still
+; checking it against a watch. Each pass takes the difference from the
+; previous reading and adds it to a 32-bit total. Taking the difference is
+; what makes the wrap harmless: the subtraction is 16-bit, so a count that
+; has gone past $FFFF still gives the right gap, as long as the loop comes
+; round more often than every 6.5 seconds.
+;
+; Both figures are on the line and they prove different things. The elapsed
+; time proves the counting and its rate, which is why it is in units a watch
+; also uses. The raw count proves the register read: it is the one thing on
+; the screen that cannot look right if the timer's low-byte latch is wrong.
+; ============================================================================
+TICK_FIRST:
+        CALL    XO_TIMER                ; the first reading is the datum, so
+        LD      (T_PREV), HL            ; the first gap is not the whole count
+        LD      (T_FIRST), HL           ; kept for test/check_clock.py, which
+        RET                             ; needs to know where counting began
+
+; TICK_ADD - read the timer and add the gap to the total, nothing drawn.
+; The simulator exit calls this on its own so that the total is current at
+; the instant the run stops and check_clock.py can compare it exactly.
+TICK_ADD:
+        CALL    XO_TIMER
+        LD      (T_RAW), HL
+        LD      DE, (T_PREV)
+        LD      (T_PREV), HL
+        OR      A
+        SBC     HL, DE                  ; the gap, right across a wrap
+        LD      DE, (ELAPSED)
+        ADD     HL, DE
+        LD      (ELAPSED), HL
+        RET     NC
+        LD      HL, (ELAPSED + 2)
+        INC     HL
+        LD      (ELAPSED + 2), HL
+        RET
+
+TICK:
+        CALL    TICK_ADD
+        LD      HL, (ELAPSED)           ; tenths of a second = the total / 1000
+        LD      (NUM), HL
+        LD      HL, (ELAPSED + 2)
+        LD      (NUM + 2), HL
+        LD      DE, 1000
+        CALL    DIV32
+
+        LD      HL, NUM                 ; nothing to redraw unless the figure
+        LD      DE, SHOWN               ; on the screen has actually changed
+        LD      B, 4
+TK_SAME:
+        LD      A, (DE)
+        CP      (HL)
+        JR      NZ, TK_DRAW
+        INC     HL
+        INC     DE
+        DJNZ    TK_SAME
+        RET
+TK_DRAW:
+        LD      HL, NUM
+        LD      DE, SHOWN
+        LD      BC, 4
+        LDIR
+
+        LD      DE, 10                  ; and take the figures off it in turn
+        CALL    DIV32
+        LD      A, L
+        LD      (F_TENTH), A
+        LD      DE, 60
+        CALL    DIV32
+        LD      A, L
+        LD      (F_SEC), A
+        LD      HL, (NUM)               ; minutes; a run would have to last
+        LD      (F_MIN), HL             ; six weeks to need the other two bytes
+
+        LD      HL, TBUF                ; blank it, so a shorter reading cannot
+        LD      B, TLEN                 ; leave the tail of a longer one behind
+        LD      A, ' '
+TK_BLANK:
+        LD      (HL), A
+        INC     HL
+        DJNZ    TK_BLANK
+        XOR     A
+        LD      (HL), A
+
+        LD      HL, TBUF
+        LD      DE, S_ELAPSED
+        CALL    PUTS
+        LD      BC, (F_MIN)
+        CALL    PUTDEC
+        LD      (HL), ':'
+        INC     HL
+        LD      A, (F_SEC)
+        CALL    PUT2
+        LD      (HL), '.'
+        INC     HL
+        LD      A, (F_TENTH)
+        ADD     A, '0'
+        LD      (HL), A
+        INC     HL
+        LD      DE, S_RAW
+        CALL    PUTS
+        LD      BC, (T_RAW)
+        LD      (T_DRAWN), BC           ; what the line says, for the checker
+        CALL    PUTHEX
+
+        LD      D, TROW
+        LD      E, TCOL
+        CALL    XO_TEXT_AT
+        RET     C
+        LD      HL, TBUF
+        JP      XO_TEXT_STR
+
+; DIV32 - NUM = NUM / DE, with the remainder in HL. DE and C survive.
+;
+; Shift and subtract, 32 times: the dividend moves left a bit at a time into
+; a running remainder, and wherever the divisor will go out of it, it goes
+; and the bit just vacated at the bottom becomes a one. The divisor has to be
+; small enough that the doubled remainder still fits in HL, which every
+; divisor here is.
+DIV32:
+        LD      HL, 0
+        LD      B, 32
+DV_1:
+        LD      A, (NUM + 0)
+        ADD     A, A
+        LD      (NUM + 0), A
+        LD      A, (NUM + 1)
+        ADC     A, A
+        LD      (NUM + 1), A
+        LD      A, (NUM + 2)
+        ADC     A, A
+        LD      (NUM + 2), A
+        LD      A, (NUM + 3)
+        ADC     A, A
+        LD      (NUM + 3), A
+        ADC     HL, HL                  ; the bit that fell off the top
+        OR      A                       ; LD leaves the flags alone, so that
+        SBC     HL, DE                  ; carry is still the one meant
+        JR      NC, DV_2
+        ADD     HL, DE                  ; it would not go
+        JR      DV_3
+DV_2:
+        LD      A, (NUM + 0)            ; it went: a one at the bottom
+        OR      1
+        LD      (NUM + 0), A
+DV_3:
+        DJNZ    DV_1
+        RET
+
+; PUTS - the string at DE to the buffer at HL, up to its zero.
+PUTS:
+        LD      A, (DE)
+        OR      A
+        RET     Z
+        LD      (HL), A
+        INC     HL
+        INC     DE
+        JR      PUTS
+
+; PUT2 - A, 0 to 99, as exactly two digits at HL.
+PUT2:
+        LD      B, 0
+PT_1:
+        CP      10
+        JR      C, PT_2
+        SUB     10
+        INC     B
+        JR      PT_1
+PT_2:
+        PUSH    AF
+        LD      A, B
+        ADD     A, '0'
+        LD      (HL), A
+        INC     HL
+        POP     AF
+        ADD     A, '0'
+        LD      (HL), A
+        INC     HL
+        RET
+
+; PUTDEC - BC as decimal at HL, no leading zeros, at least one digit.
+; The digits come out least significant first, so they go on the stack and
+; come back off in reading order.
+PUTDEC:
+        LD      (NUM), BC
+        LD      BC, 0
+        LD      (NUM + 2), BC
+        LD      C, 0                    ; how many digits are on the stack
+PDC_1:
+        PUSH    HL
+        LD      DE, 10
+        CALL    DIV32
+        LD      A, L
+        POP     HL
+        PUSH    AF
+        INC     C
+        LD      A, (NUM + 0)
+        LD      E, A
+        LD      A, (NUM + 1)
+        OR      E
+        JR      NZ, PDC_1
+PDC_2:
+        POP     AF
+        ADD     A, '0'
+        LD      (HL), A
+        INC     HL
+        DEC     C
+        JR      NZ, PDC_2
+        RET
+
+; PUTHEX - BC as four hex digits at HL.
+PUTHEX:
+        LD      A, B
+        CALL    PH_BYTE
+        LD      A, C
+PH_BYTE:
+        PUSH    AF
+        RRCA
+        RRCA
+        RRCA
+        RRCA
+        CALL    PH_NIB
+        POP     AF
+PH_NIB:
+        AND     00Fh
+        ADD     A, 090h
+        DAA
+        ADC     A, 040h
+        DAA
+        LD      (HL), A
+        INC     HL
+        RET
+
+; A = the row number. Fills ROWBUF with one row of (x + y) & 255, two pixels
+; to a word, even pixel in the high byte as the card expects.
+BUILD_ROW:
+        LD      HL, ROWBUF
+        LD      C, A
+        LD      B, 160
+BR_LOOP:
+        LD      A, C
+        LD      (HL), A
+        INC     HL
+        INC     C
+        LD      A, C
+        LD      (HL), A
+        INC     HL
+        INC     C
+        DJNZ    BR_LOOP
+        RET
+
+NOCARD:
+        LD      E, A
+        LD      DE, MSG_NOCARD
+        LD      C, 9
+        JP      BDOS
+FAILED:
+        LD      (ERRC), A
+        CALL    RESTORE
+        LD      DE, MSG_FAIL
+        LD      C, 9
+        CALL    BDOS
+        LD      A, (ERRC)
+        ADD     A, 030h
+        LD      E, A
+        LD      C, 2
+        CALL    BDOS
+        LD      SP, (SAVESP)
+        RET
+
+        INCLUDE "xosera.z80"
+        INCLUDE "xopal.inc"
+        INCLUDE "xopal_default.inc"
+
+MSG1:      DEFB "RCBus-80  Xosera 320x240 8bpp  playfield B overlay", 0
+MSG2:      DEFB "diagonal bands: any skew here is an addressing fault", 0
+MSG_WAIT:  DEFB 13,10,"Bands and overlay are up, and the clock on the third line is\r\n"
+           DEFB "running. It should keep time with a watch. Press a key to put\r\n"
+           DEFB "the console back.",13,10,"$"
+S_ELAPSED: DEFB "elapsed ", 0
+S_RAW:     DEFB "   timer $", 0
+MSG_DONE:  DEFB 13,10,"Console restored.",13,10,"$"
+MSG_NOCARD: DEFB 13,10,"No Xosera answered at base $A0.",13,10,"$"
+MSG_FAIL:  DEFB 13,10,"A call failed, error $"
+
+SAVESP:  DEFW 0
+SV_GFX:  DEFW 0
+SV_TILE: DEFW 0
+SV_DISP: DEFW 0
+SV_LLEN: DEFW 0
+SV_PBGFX: DEFW 0
+SV_PBTILE: DEFW 0
+SV_PBDISP: DEFW 0
+SV_PBLLEN: DEFW 0
+ERRC:    DEFB 0
+T_FIRST: DEFW 0                         ; the reading counting started from
+T_PREV:  DEFW 0                         ; the previous raw reading
+T_RAW:   DEFW 0                         ; the newest reading
+T_DRAWN: DEFW 0                         ; and the one the line shows
+ELAPSED: DEFW 0, 0                      ; tenths of a millisecond, 32-bit
+SHOWN:   DEFW 0FFFFh, 0FFFFh            ; the tenths of a second last drawn,
+                                        ; impossible so the first pass draws
+NUM:     DEFW 0, 0                      ; DIV32 works in place on this
+F_MIN:   DEFW 0
+F_SEC:   DEFB 0
+F_TENTH: DEFB 0
+TBUF:    DEFS TLEN + 1
+ROWNO:   DEFW 0
+ROWBUF:  DEFS 320

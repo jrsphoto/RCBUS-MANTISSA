@@ -1,0 +1,256 @@
+; blitprobe.z80 - ask the card whether it has a blitter and pixel addressing.
+;
+; Neither can be taken on trust. The blitter is a build-time option in the
+; Xosera gateware and reports itself in XM_FEATURE bit 5. Pixel addressing
+; has no feature bit at all, so the only way to know is to use it: plot a
+; pixel, read the word back, and see whether it landed where the card's own
+; address arithmetic says it should.
+;
+; Everything is drawn into buffer 1, which is never shown, and the display
+; registers and palette A are put back before this exits.
+;
+; Build: ./build.sh probe
+
+        ORG     00100h
+
+BDOS    EQU     0005h
+
+        JP      START
+
+        INCLUDE "xosera.z80"
+        INCLUDE "xopal_default.inc"
+
+START:
+        LD      DE, MSG_HELLO
+        CALL    PRSTR
+        CALL    XO_INIT
+        JP      C, NO_CARD
+
+        ; keep what the console had
+        LD      HL, XR_PA_GFX_CTRL
+        CALL    XO_XR_RD
+        LD      (SV_GFX), DE
+        LD      HL, XR_PA_TILE_CTRL
+        CALL    XO_XR_RD
+        LD      (SV_TILE), DE
+        LD      HL, XR_PA_DISP_ADDR
+        CALL    XO_XR_RD
+        LD      (SV_DISP), DE
+        LD      HL, XR_PA_LINE_LEN
+        CALL    XO_XR_RD
+        LD      (SV_LLEN), DE
+
+; --- what does XM_FEATURE say? ----------------------------------------------
+        LD      DE, MSG_FEAT
+        CALL    PRSTR
+        LD      A, XM_FEATURE
+        CALL    XO_REG_RD
+        LD      (SV_FEAT), DE
+        LD      A, D
+        CALL    PRHEX
+        LD      A, E
+        CALL    PRHEX
+        LD      DE, MSG_NL
+        CALL    PRSTR
+
+        LD      DE, MSG_BLIT
+        CALL    PRSTR
+        CALL    XO_HAS_BLIT
+        OR      A
+        LD      DE, MSG_NO
+        JR      Z, PB_SAY
+        LD      DE, MSG_YES
+PB_SAY:
+        CALL    PRSTR
+
+; --- does pixel addressing work? --------------------------------------------
+        LD      A, XO_MODE_4BPP2
+        CALL    XO_MODE_SET
+        JP      C, FAILED
+        LD      A, 1                    ; buffer 1: never displayed
+        CALL    XO_DRAW_TO
+        CALL    XO_PIXEL_ON
+        JP      C, FAILED
+        LD      DE, 0
+        CALL    XO_CLEAR
+        JP      C, FAILED
+
+        LD      HL, 4                   ; four pixels sharing one word
+        LD      DE, 5
+        LD      A, 1
+        CALL    XO_PIXEL
+        LD      HL, 5
+        LD      DE, 5
+        LD      A, 2
+        CALL    XO_PIXEL
+        LD      HL, 6
+        LD      DE, 5
+        LD      A, 3
+        CALL    XO_PIXEL
+        LD      HL, 7
+        LD      DE, 5
+        LD      A, 4
+        CALL    XO_PIXEL
+        JP      C, FAILED
+
+        LD      HL, (XO_MODE_LLEN)
+        LD      DE, 5
+        CALL    XO_MUL16
+        LD      DE, 1
+        ADD     HL, DE
+        LD      DE, (XO_MODE_BUF1)
+        ADD     HL, DE
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, FAILED
+        CALL    XO_VRAM_RD
+        JP      C, FAILED
+        LD      (SV_PIX), DE
+
+        LD      DE, MSG_PIX
+        CALL    PRSTR
+        LD      DE, (SV_PIX)
+        LD      A, D
+        CALL    PRHEX
+        LD      A, E
+        CALL    PRHEX
+        LD      DE, MSG_WANT1234
+        CALL    PRSTR
+
+; --- does the blitter fill? -------------------------------------------------
+        LD      A, 5
+        CALL    XO_BLIT_FILL
+        JR      C, PB_NOFILL
+        CALL    XO_BLIT_WAIT            ; the CARD, not the queue: reading
+                                        ; back after XO_BLIT_READY catches
+                                        ; the far end still unwritten
+        LD      HL, (XO_MODE_BUF1)
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, FAILED
+        CALL    XO_VRAM_RD
+        JP      C, FAILED
+        LD      (SV_FIRST), DE
+        LD      HL, (XO_MODE_LLEN)
+        LD      DE, (XO_MODE_H)
+        CALL    XO_MUL16
+        DEC     HL
+        LD      DE, (XO_MODE_BUF1)
+        ADD     HL, DE
+        LD      DE, 1
+        CALL    XO_VRAM_SETR
+        JP      C, FAILED
+        CALL    XO_VRAM_RD
+        JP      C, FAILED
+        LD      (SV_LAST), DE
+
+        LD      DE, MSG_FILL
+        CALL    PRSTR
+        LD      DE, (SV_FIRST)
+        LD      A, D
+        CALL    PRHEX
+        LD      A, E
+        CALL    PRHEX
+        LD      DE, MSG_AND
+        CALL    PRSTR
+        LD      DE, (SV_LAST)
+        LD      A, D
+        CALL    PRHEX
+        LD      A, E
+        CALL    PRHEX
+        LD      DE, MSG_WANT5555
+        CALL    PRSTR
+        JR      PB_REST
+PB_NOFILL:
+        LD      DE, MSG_NOFILL
+        CALL    PRSTR
+
+PB_REST:
+        LD      HL, XR_COLOR_A_ADDR
+        LD      IX, PAL_DEF
+        LD      BC, 256
+        CALL    XO_XR_BLOCK
+        LD      HL, XR_PA_TILE_CTRL
+        LD      DE, (SV_TILE)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_DISP_ADDR
+        LD      DE, (SV_DISP)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_LINE_LEN
+        LD      DE, (SV_LLEN)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_GFX_CTRL
+        LD      DE, (SV_GFX)
+        CALL    XO_XR_WR
+        LD      DE, MSG_DONE
+        CALL    PRSTR
+        RET
+
+NO_CARD:
+        LD      DE, MSG_NOCARD
+        CALL    PRSTR
+        RET
+FAILED:
+        LD      DE, MSG_FAILED
+        CALL    PRSTR
+        RET
+
+; Console output through function 6, which does no keyboard polling.
+PRSTR:
+        LD      A, (DE)
+        CP      '$'
+        RET     Z
+        PUSH    DE
+        LD      E, A
+        LD      C, 6
+        CALL    BDOS
+        POP     DE
+        INC     DE
+        JR      PRSTR
+
+PRHEX:
+        PUSH    AF
+        RRCA
+        RRCA
+        RRCA
+        RRCA
+        CALL    PRNIB
+        POP     AF
+PRNIB:
+        AND     00Fh
+        ADD     A, 030h
+        CP      03Ah
+        JR      C, PRN_OUT
+        ADD     A, 7
+PRN_OUT:
+        PUSH    DE
+        LD      E, A
+        LD      C, 6
+        CALL    BDOS
+        POP     DE
+        RET
+
+MSG_HELLO:  DEFB 13,10,"Xosera blitter and pixel-address probe.",13,10,"$"
+MSG_FEAT:   DEFB "XM_FEATURE reads ","$"
+MSG_BLIT:   DEFB "blitter (bit 5): ","$"
+MSG_YES:    DEFB "YES",13,10,"$"
+MSG_NO:     DEFB "NO - this card's gateware was built without it",13,10,"$"
+MSG_PIX:    DEFB "four pixels in one word read back ","$"
+MSG_WANT1234: DEFB ", wanted 1234",13,10,"$"
+MSG_FILL:   DEFB "blit fill, first and last word: ","$"
+MSG_AND:    DEFB " and ","$"
+MSG_WANT5555: DEFB ", wanted 5555 both",13,10,"$"
+MSG_NOFILL: DEFB "XO_BLIT_FILL refused: no blitter on this card",13,10,"$"
+MSG_NOCARD: DEFB "No Xosera card answered at A0.",13,10,"$"
+MSG_FAILED: DEFB "a library call reported an error",13,10,"$"
+MSG_DONE:   DEFB "display restored.",13,10,"$"
+MSG_NL:     DEFB 13,10,"$"
+
+SV_GFX:   DEFW 0
+SV_TILE:  DEFW 0
+SV_DISP:  DEFW 0
+SV_LLEN:  DEFW 0
+SV_FEAT:  DEFW 0
+SV_PIX:   DEFW 0
+SV_FIRST: DEFW 0
+SV_LAST:  DEFW 0

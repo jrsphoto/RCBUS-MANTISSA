@@ -1,0 +1,1251 @@
+; solid_fpu.z80 - the rotating flat-shaded solid on the MC68882.
+;
+; The same object and the same arithmetic as solid_sw.c, which does it in
+; software float: an icosahedron subdivided once, 42 vertices and 80 faces,
+; both read from solid_data.inc, which gen_solid.py writes at the same time
+; as the C version's solid_data.h. One generator, so the two paths cannot
+; disagree about the shape.
+;
+; Everything per-pixel is in cube3d_vid.asm and is shared with the software
+; version unchanged, so what differs between the two programs is only how
+; the sums are done.
+;
+; ---------------------------------------------------------------------------
+; Why this is assembly and not the same C with the FPU math library under it
+; ---------------------------------------------------------------------------
+;
+; The library is a drop-in replacement for z88dk's software float, so that
+; would have been one line of build script. It would also have been SLOWER,
+; and the measured per-operation costs say so plainly: through the library
+; this card's add is 6x slower than software and its multiply 2.9x slower.
+; It only wins on divide, square root and the transcendentals. A rotation is
+; mostly multiplies and adds, so a straight swap would have made the frame
+; worse, not better.
+;
+; What makes the card win is not the arithmetic, it is not moving the
+; numbers. An operation driven from C costs about 2672 T-states, of which
+; the sum itself is 431 and three operand transfers are 1620. Keep the
+; values in the chip's eight registers and chain the operations and a
+; register-to-register operation measures 17.7 us against 183 for the same
+; operation with its operands in memory. That is the whole technique, and
+; docs/writing-fast-code.md is where it is written down.
+;
+; So every loop here loads what it needs once, does as much as it can inside
+; FP0 to FP7, and stores once. The FPU lock is taken at the start and held
+; for the whole run: it is a flag, not an interrupt mask, so holding it
+; costs nothing and saves 247 T-states an operation.
+;
+; ---------------------------------------------------------------------------
+; The register plan
+; ---------------------------------------------------------------------------
+;
+; The vertex loop, 42 times a frame. Four registers hold the frame's trig and
+; never move; four are the working set:
+;
+;   FP4 cos a   FP5 sin a   FP6 cos b   FP7 sin b      for the whole loop
+;   FP0 to FP3  x, y, z and one temporary
+;
+; Eight is one short of what the loop wants, which is why y is loaded twice.
+; A second load is 29 us; spilling a partial result and fetching it back
+; would be two transfers, and reloading from the vertex table is one.
+;
+; The face loop, 80 times a frame. It is in two halves so that a face
+; pointing away costs as little as possible:
+;
+;   first   rx and ry of the three corners, six loads, enough to work out
+;           the normal's z and decide whether the face is seen at all
+;   then    only if it is seen, rz as well, the other two components of the
+;           normal, its length and the shading
+;
+; About half the faces stop after the first half, and they never pay for the
+; three rz loads or the square root. The software version computes the whole
+; normal before it looks at the sign, because in C there is nothing to gain
+; by not doing so; here it is three transfers and fourteen operations.
+;
+; ---------------------------------------------------------------------------
+; Build: ../build.sh solidfpu
+; ============================================================================
+
+        ORG     0100h
+
+SCR_CX      EQU     160                     ; the middle of the screen
+SCR_CY      EQU     120
+NSHADE  EQU     13                      ; palette entries 1 to 13 are the ramp
+
+        JP      START
+
+; Printing goes through CPMBD rather than straight to 0005h so that the
+; checked build can run under the simulator, where there is no CP/M: a call
+; to address 5 there falls through the empty page into the jump at 0100h and
+; the program never gets past its own banner. cube3d_vid.asm calls BDOS as
+; well, in chkesc and pch, but the checked build stops before either.
+IFDEF SIM
+        DEFC    CPMBD = SIMRET
+ELSE
+        DEFC    CPMBD = 0005h
+ENDIF
+SIMRET: RET
+
+        INCLUDE "solid_data.inc"
+
+; --- the command words the chip is given -----------------------------------
+; A register-to-register word is (source << 10) | (destination << 7) | opmode,
+; and for the ones that take an operand from memory bits 15-13 are 010 going
+; in and 011 coming out, with the format in bits 12-10. These are written out
+; as numbers rather than built at run time because they never change, and
+; FPU_SEQ_RR wants a table it can stream.
+
+CMD_LD_0        EQU     04400h          ; FMOVE.S <ea>, FP0
+CMD_LD_1        EQU     04480h          ; FMOVE.S <ea>, FP1
+CMD_LD_2        EQU     04500h          ; FMOVE.S <ea>, FP2
+CMD_LD_3        EQU     04580h          ; FMOVE.S <ea>, FP3
+CMD_LD_4        EQU     04600h          ; FMOVE.S <ea>, FP4
+CMD_LD_5        EQU     04680h          ; FMOVE.S <ea>, FP5
+CMD_LD_6        EQU     04700h          ; FMOVE.S <ea>, FP6
+CMD_LD_7        EQU     04780h          ; FMOVE.S <ea>, FP7
+
+CMD_ST_0        EQU     06400h          ; FMOVE.S FP0, <ea>
+CMD_ST_1        EQU     06480h          ; FMOVE.S FP1, <ea>
+CMD_ST_2        EQU     06500h          ; FMOVE.S FP2, <ea>
+
+CMD_STW_0       EQU     07000h          ; FMOVE.W FP0, <ea>   16-bit integer
+CMD_STW_1       EQU     07080h          ; FMOVE.W FP1, <ea>
+CMD_STW_2       EQU     07100h          ; FMOVE.W FP2, <ea>
+
+CMD_LDW_0       EQU     05000h          ; FMOVE.W <ea>, FP0   16-bit integer
+CMD_LDW_1       EQU     05080h          ; FMOVE.W <ea>, FP1
+CMD_LDL_0       EQU     04000h          ; FMOVE.L <ea>, FP0   32-bit integer
+
+; ============================================================================
+START:
+        LD      (SAVESP), SP
+        LD      DE, MSG_HELLO
+        CALL    PRSTR
+
+        CALL    FPU_INIT                ; is the card there at all?
+        JP      C, ERR_NOFPU
+        LD      HL, TITLE_F             ; the overlay says which path this is
+        CALL    _vidtitle
+        CALL    _vidinit
+        LD      A, L
+        OR      A
+        JP      NZ, ERR_NOVID
+
+        CALL    FPU_LOCK_GET            ; held for the whole run; see the note
+        JP      C, ERR_FPU              ; at the top
+
+        LD      HL, 0                   ; the two angles start at zero
+        LD      (ANG_A), HL
+        LD      (ANG_A + 2), HL
+        LD      (ANG_B), HL
+        LD      (ANG_B + 2), HL
+IFDEF SIM
+        ; One frame at a fixed angle. 0.6 and 0.4 radians are nothing
+        ; special; they are only both non-zero, so that every term in both
+        ; rotations does some work and a dropped one would show.
+        LD      HL, 0999Ah              ; 0.6
+        LD      (ANG_A), HL
+        LD      HL, 03F19h
+        LD      (ANG_A + 2), HL
+        LD      HL, 0CCCDh              ; 0.4
+        LD      (ANG_B), HL
+        LD      HL, 03ECCh
+        LD      (ANG_B + 2), HL
+ENDIF
+
+; ============================ one frame =====================================
+FRAME:
+        CALL    _xtimer
+        LD      (T_FRAME), HL
+        ; The overlay shows the PREVIOUS frame's time. It has to: the figure
+        ; for this frame is not known until the frame is over, and measuring
+        ; only up to the last draw would leave the overlay and the stats
+        ; themselves out of the total and flatter the result.
+        LD      HL, (DT)
+        LD      A, H
+        OR      L
+        CALL    NZ, SHOW_STATS
+
+        ; --- the frame's trig ----------------------------------------------
+        ; FSINCOS gives both in one instruction: sine to the register in bits
+        ; 9-7, cosine to the one in bits 2-0. Two of them put cos a, sin a,
+        ; cos b and sin b where the vertex loop expects them, and they stay
+        ; there for all 42 vertices.
+        LD      A, 1
+        LD      (STAGE), A
+        LD      HL, ANG_A
+        LD      DE, CMD_LD_0
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, ANG_B
+        LD      DE, CMD_LD_1
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      A, 2
+        LD      (STAGE), A
+        LD      HL, SEQ_TRIG
+        LD      B, 2
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+
+; ---------------------------------------------------------------------------
+; Every vertex: rotate about y, then about x, then project.
+; ---------------------------------------------------------------------------
+        CALL    _xtimer
+        LD      (T_VERT), HL
+
+        LD      HL, VTX                  ; the three source tables walk together
+        LD      (PSX), HL
+        LD      HL, VTY
+        LD      (PSY), HL
+        LD      HL, VTZ
+        LD      (PSZ), HL
+        LD      HL, RX                  ; and so do the three rotated ones
+        LD      (PRX), HL
+        LD      HL, RY
+        LD      (PRY), HL
+        LD      HL, RZ
+        LD      (PRZ), HL
+        LD      HL, SPX
+        LD      (PPX), HL
+        LD      HL, SPY
+        LD      (PPY), HL
+        LD      A, NVERT
+        LD      (VCOUNT), A
+
+VERTEX:
+        LD      A, 3
+        LD      (STAGE), A
+        LD      HL, (PSX)               ; x into FP0, z into FP2
+        LD      DE, CMD_LD_0
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, (PSZ)
+        LD      DE, CMD_LD_2
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+
+        LD      A, 4
+        LD      (STAGE), A
+        LD      HL, SEQ_ROTY            ; x1 into FP0, z1 into FP2
+        LD      B, 8
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+
+        LD      A, 5
+        LD      (STAGE), A
+        LD      HL, (PSY)               ; y into FP1
+        LD      DE, CMD_LD_1
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, SEQ_ROTX1           ; z1' into FP2, z1*sb left in FP3
+        LD      B, 5
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+
+        LD      A, 6
+        LD      (STAGE), A
+        LD      HL, (PSY)               ; y again: see the register plan
+        LD      DE, CMD_LD_1
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, SEQ_ROTX2           ; y1 into FP1
+        LD      B, 2
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+
+        ; The rotated position, kept because a face normal has to be worked
+        ; out from it. Screen coordinates will not do: they have the
+        ; perspective divide in them already, which bends the normal.
+        LD      A, 7
+        LD      (STAGE), A
+        LD      HL, (PRX)
+        LD      DE, CMD_ST_0
+        LD      C, 4
+        CALL    FPU_FAST_STORE_I
+        JP      C, ERR_FPU
+        LD      HL, (PRY)
+        LD      DE, CMD_ST_1
+        LD      C, 4
+        CALL    FPU_FAST_STORE_I
+        JP      C, ERR_FPU
+        LD      HL, (PRZ)
+        LD      DE, CMD_ST_2
+        LD      C, 4
+        CALL    FPU_FAST_STORE_I
+        JP      C, ERR_FPU
+
+        ; --- project -------------------------------------------------------
+        ; w = SCALE / (DIST + z1), then x1*w and y1*w. z1 has just been
+        ; stored, so its register can be reused for SCALE and the working
+        ; set is back to four.
+        LD      A, 8
+        LD      (STAGE), A
+        LD      HL, DIST_F
+        LD      DE, CMD_LD_3
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, SEQ_PROJ1           ; FP3 = DIST + z1
+        LD      B, 1
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+        LD      HL, SCALE_F
+        LD      DE, CMD_LD_2
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, SEQ_PROJ2           ; FP0 = x1*w, FP1 = y1*w, truncated
+        LD      B, 5
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+
+        LD      A, 9
+        LD      (STAGE), A
+        LD      HL, SCRATCH             ; out as 16-bit integers
+        LD      DE, CMD_STW_0
+        LD      C, 2
+        CALL    FPU_FAST_STORE_I
+        JP      C, ERR_FPU
+        LD      HL, (SCRATCH)
+        LD      DE, SCR_CX
+        ADD     HL, DE
+        LD      E, L
+        LD      D, H
+        LD      HL, (PPX)
+        LD      (HL), E
+        INC     HL
+        LD      (HL), D
+
+        LD      HL, SCRATCH
+        LD      DE, CMD_STW_1
+        LD      C, 2
+        CALL    FPU_FAST_STORE_I
+        JP      C, ERR_FPU
+        LD      HL, (SCRATCH)
+        LD      DE, SCR_CY
+        ADD     HL, DE
+        LD      E, L
+        LD      D, H
+        LD      HL, (PPY)
+        LD      (HL), E
+        INC     HL
+        LD      (HL), D
+
+        ; --- on to the next vertex -----------------------------------------
+        LD      HL, (PSX)
+        CALL    ADD4
+        LD      (PSX), HL
+        LD      HL, (PSY)
+        CALL    ADD4
+        LD      (PSY), HL
+        LD      HL, (PSZ)
+        CALL    ADD4
+        LD      (PSZ), HL
+        LD      HL, (PRX)
+        CALL    ADD4
+        LD      (PRX), HL
+        LD      HL, (PRY)
+        CALL    ADD4
+        LD      (PRY), HL
+        LD      HL, (PRZ)
+        CALL    ADD4
+        LD      (PRZ), HL
+        LD      HL, (PPX)
+        INC     HL
+        INC     HL
+        LD      (PPX), HL
+        LD      HL, (PPY)
+        INC     HL
+        INC     HL
+        LD      (PPY), HL
+
+        LD      HL, VCOUNT
+        DEC     (HL)
+        JP      NZ, VERTEX
+
+; ---------------------------------------------------------------------------
+; Every face: which way it points, and how squarely it faces the light.
+; ---------------------------------------------------------------------------
+        CALL    _xtimer
+        LD      (T_FACE), HL
+
+        CALL    _vidbegin
+        LD      HL, FACE
+        LD      (PFACE), HL
+        LD      A, NFACE
+        LD      (FCOUNT), A
+        LD      HL, 0
+        LD      (DRAWN), HL
+
+FACELOOP:
+        LD      HL, (PFACE)             ; the three corners, already x4
+        LD      A, (HL)
+        LD      (FA), A
+        INC     HL
+        LD      A, (HL)
+        LD      (FB), A
+        INC     HL
+        LD      A, (HL)
+        LD      (FC), A
+        INC     HL
+        LD      (PFACE), HL
+
+        ; --- is it facing us? ----------------------------------------------
+        ; Only the normal's z is needed to answer that, and only x and y of
+        ; the three corners are needed for it.
+        LD      A, 10
+        LD      (STAGE), A
+        LD      A, (FA)
+        LD      HL, RX
+        CALL    ATHL
+        LD      DE, CMD_LD_0
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      A, (FA)
+        LD      HL, RY
+        CALL    ATHL
+        LD      DE, CMD_LD_1
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      A, (FB)
+        LD      HL, RX
+        CALL    ATHL
+        LD      DE, CMD_LD_3
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      A, (FB)
+        LD      HL, RY
+        CALL    ATHL
+        LD      DE, CMD_LD_4
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      A, (FC)
+        LD      HL, RX
+        CALL    ATHL
+        LD      DE, CMD_LD_6
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      A, (FC)
+        LD      HL, RY
+        CALL    ATHL
+        LD      DE, CMD_LD_7
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+
+        LD      A, 11
+        LD      (STAGE), A
+        LD      HL, SEQ_NZ              ; FP2 = nz, and the codes set from it
+        LD      B, 10
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+        LD      L, PRED_OLT             ; seen only where nz is negative
+        CALL    FPU_TEST_COND_I
+        JP      C, ERR_FPU
+        OR      A
+        JP      Z, FACE_NEXT            ; facing away: nothing more to pay
+
+        ; --- the rest of the normal, and the shading -----------------------
+        LD      A, 12
+        LD      (STAGE), A
+        LD      A, (FA)
+        LD      HL, RZ
+        CALL    ATHL
+        LD      DE, CMD_LD_0
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      A, (FB)
+        LD      HL, RZ
+        CALL    ATHL
+        LD      DE, CMD_LD_1
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      A, (FC)
+        LD      HL, RZ
+        CALL    ATHL
+        LD      DE, CMD_LD_5
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+
+        LD      A, 13
+        LD      (STAGE), A
+        LD      HL, SEQ_SHADE1          ; FP0 = nx^2 + ny^2 + nz^2
+        LD      B, 15
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+        LD      HL, SHADE_F             ; the ramp's top step
+        LD      DE, CMD_LD_1
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, SEQ_SHADE2          ; FP2 = (-nz/len) * (NSHADE-1)
+        LD      B, 5
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+        LD      HL, SCRATCH
+        LD      DE, CMD_STW_2
+        LD      C, 2
+        CALL    FPU_FAST_STORE_I
+        JP      C, ERR_FPU
+
+        LD      HL, (SCRATCH)           ; 1 + it, held inside the ramp
+        INC     HL
+        BIT     7, H
+        JR      Z, SH_LO
+        LD      HL, 1
+SH_LO:
+        LD      DE, NSHADE
+        OR      A
+        SBC     HL, DE
+        JR      C, SH_OK
+        LD      HL, NSHADE
+        JR      SH_SET
+SH_OK:
+        ADD     HL, DE
+SH_SET:
+        LD      (TRI + 12), HL
+
+        ; --- hand the triangle to the filler -------------------------------
+        LD      A, (FA)
+        CALL    PXY
+        LD      (TRI + 0), BC
+        LD      (TRI + 2), DE
+        LD      A, (FB)
+        CALL    PXY
+        LD      (TRI + 4), BC
+        LD      (TRI + 6), DE
+        LD      A, (FC)
+        CALL    PXY
+        LD      (TRI + 8), BC
+        LD      (TRI + 10), DE
+IFDEF SIM
+        LD      A, (FCOUNT)             ; faces count down, so NFACE - FCOUNT
+        LD      B, A
+        LD      A, NFACE
+        SUB     B
+        LD      E, A
+        LD      D, 0
+        LD      HL, SIM_SHADE
+        ADD     HL, DE
+        LD      A, (TRI + 12)
+        LD      (HL), A
+ENDIF
+        CALL    _xtimer                 ; the filling is shared with the
+        PUSH    HL                      ; software version, so it has to come
+        LD      HL, TRI                 ; out of the comparison
+        CALL    _vidtri
+        CALL    _xtimer
+        POP     DE
+        OR      A
+        SBC     HL, DE
+        LD      IX, ACC_FILL
+        CALL    ACC32
+        LD      HL, (DRAWN)
+        INC     HL
+        LD      (DRAWN), HL
+
+FACE_NEXT:
+        LD      HL, FCOUNT
+        DEC     (HL)
+        JP      NZ, FACELOOP
+
+        CALL    _vidshow
+IFDEF SIM
+        JP      DONE                    ; one frame is all the check needs
+ENDIF
+        CALL    _xtimer                 ; where this frame's time went
+        LD      (T_DRAW), HL
+        LD      DE, (T_VERT)
+        LD      HL, (T_FACE)
+        OR      A
+        SBC     HL, DE
+        LD      IX, ACC_VERT
+        CALL    ACC32
+        LD      DE, (T_FACE)
+        LD      HL, (T_DRAW)
+        OR      A
+        SBC     HL, DE
+        LD      IX, ACC_FACE
+        CALL    ACC32
+
+        LD      HL, (FRAMES)
+        INC     HL
+        LD      (FRAMES), HL
+        LD      A, L
+        AND     007h
+        JR      NZ, NO_DOT
+        LD      L, '.'
+        CALL    _pch
+NO_DOT:
+
+        ; --- wind the angles on ---------------------------------------------
+        LD      A, 15
+        LD      (STAGE), A
+        LD      HL, ANG_A
+        LD      DE, CMD_LD_0
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, STEP_A
+        LD      DE, CMD_LD_1
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, ANG_B
+        LD      DE, CMD_LD_2
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, STEP_B
+        LD      DE, CMD_LD_3
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, TWOPI_F             ; FP4 is free between frames
+        LD      DE, CMD_LD_4
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, SEQ_WIND
+        LD      B, 2
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+
+        ; Round the angles back once they pass a full turn, as the software
+        ; version does. Nothing visible depends on it over a run of minutes,
+        ; but an angle that only ever grows loses resolution, and the two
+        ; programs are meant to be doing the same arithmetic.
+        LD      HL, SEQ_CMPA
+        LD      B, 1
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+        LD      L, PRED_OGT
+        CALL    FPU_TEST_COND_I
+        JP      C, ERR_FPU
+        OR      A
+        JR      Z, NO_WRAP_A
+        LD      HL, SEQ_SUBA
+        LD      B, 1
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+NO_WRAP_A:
+        LD      HL, SEQ_CMPB
+        LD      B, 1
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+        LD      L, PRED_OGT
+        CALL    FPU_TEST_COND_I
+        JP      C, ERR_FPU
+        OR      A
+        JR      Z, NO_WRAP_B
+        LD      HL, SEQ_SUBB
+        LD      B, 1
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+NO_WRAP_B:
+        LD      HL, ANG_A
+        LD      DE, CMD_ST_0
+        LD      C, 4
+        CALL    FPU_FAST_STORE_I
+        JP      C, ERR_FPU
+        LD      HL, ANG_B
+        LD      DE, CMD_ST_2
+        LD      C, 4
+        CALL    FPU_FAST_STORE_I
+        JP      C, ERR_FPU
+
+        CALL    _xtimer                 ; the whole iteration, overlay included
+        LD      DE, (T_FRAME)
+        OR      A
+        SBC     HL, DE
+        LD      (DT), HL
+        LD      DE, (TOTAL)
+        ADD     HL, DE
+        LD      (TOTAL), HL
+        JR      NC, NO_CARRY2
+        LD      HL, (TOTAL + 2)
+        INC     HL
+        LD      (TOTAL + 2), HL
+NO_CARRY2:
+        CALL    _chkesc
+        LD      A, H
+        OR      L
+        JP      Z, FRAME
+
+; ============================ finished ======================================
+        CALL    FPU_LOCK_PUT
+        CALL    _vidend
+
+        LD      DE, MSG_FRAMES
+        CALL    PRSTR
+        LD      HL, (FRAMES)            ; into the 32-bit printer's shape
+        LD      (FRAMES32), HL
+        LD      HL, 0
+        LD      (FRAMES32 + 2), HL
+        LD      HL, FRAMES32
+        CALL    PRDEC32
+        LD      DE, MSG_TIME
+        CALL    PRSTR
+        LD      HL, TOTAL
+        CALL    PRSECS
+        LD      DE, MSG_SECS
+        CALL    PRSTR
+        LD      DE, MSG_PER
+        CALL    PRSTR
+        LD      HL, TOTAL
+        CALL    PRMS
+        LD      DE, MSG_MSF
+        CALL    PRSTR
+
+        ; The same breakdown the software version prints, in the same order,
+        ; so the two reports can be read side by side.
+        LD      DE, MSG_WHERE
+        CALL    PRSTR
+        LD      DE, MSG_W1
+        CALL    PRSTR
+        LD      HL, ACC_VERT
+        CALL    PRMS
+        LD      DE, MSG_W2
+        CALL    PRSTR
+        LD      HL, ACC_FACE
+        CALL    PRMS
+        LD      DE, MSG_W3
+        CALL    PRSTR
+        LD      HL, ACC_FILL
+        CALL    PRMS
+        LD      DE, MSG_W4
+        CALL    PRSTR
+        LD      HL, (ACC_FACE)          ; the shading arithmetic is what is
+        LD      DE, (ACC_FILL)          ; left of the face phase
+        OR      A
+        SBC     HL, DE
+        LD      (SCRATCH), HL
+        LD      HL, (ACC_FACE + 2)
+        LD      DE, (ACC_FILL + 2)
+        SBC     HL, DE
+        LD      (SCRATCH + 2), HL
+        LD      HL, SCRATCH
+        CALL    PRMS
+        LD      DE, MSG_NL
+        CALL    PRSTR
+DONE:
+        LD      SP, (SAVESP)
+        RET
+
+ERR_NOFPU:
+        LD      DE, MSG_NOFPU
+        CALL    PRSTR
+        JR      DONE
+ERR_NOVID:
+        LD      DE, MSG_NOVID
+        CALL    PRSTR
+        JR      DONE
+ERR_FPU:
+        PUSH    AF
+        CALL    FPU_LOCK_PUT
+        CALL    _vidend
+        LD      DE, MSG_FERR
+        CALL    PRSTR
+        POP     AF
+        CALL    PRHEX
+        LD      DE, MSG_STAGE
+        CALL    PRSTR
+        LD      A, (STAGE)
+        CALL    PRHEX
+        LD      DE, MSG_NL
+        CALL    PRSTR
+        JR      DONE
+
+; ============================================================================
+; Small helpers
+; ============================================================================
+
+; ADD4 - HL = HL + 4, for walking a table of four-byte floats.
+ADD4:
+        INC     HL
+        INC     HL
+        INC     HL
+        INC     HL
+        RET
+
+; ATHL - HL = HL + A, where A is a vertex number already multiplied by four.
+; The face table carries them pre-multiplied so there is no shifting here.
+ATHL:
+        LD      E, A
+        LD      D, 0
+        ADD     HL, DE
+        RET
+
+; PXY - the screen position of vertex A (pre-multiplied by four, so it is
+; halved to index the two-byte tables). BC = x, DE = y.
+PXY:
+        SRL     A
+        LD      E, A
+        LD      D, 0
+        LD      HL, SPX
+        ADD     HL, DE
+        LD      C, (HL)
+        INC     HL
+        LD      B, (HL)
+        LD      HL, SPY
+        ADD     HL, DE
+        LD      E, (HL)
+        INC     HL
+        LD      D, (HL)
+        RET
+
+; ACC32 - add HL to the 32-bit total that IX points at.
+ACC32:
+        LD      E, (IX + 0)
+        LD      D, (IX + 1)
+        ADD     HL, DE
+        LD      (IX + 0), L
+        LD      (IX + 1), H
+        RET     NC
+        LD      L, (IX + 2)
+        LD      H, (IX + 3)
+        INC     HL
+        LD      (IX + 2), L
+        LD      (IX + 3), H
+        RET
+
+; SHOW_STATS - put the previous frame's rate in the overlay.
+;
+; Frames a second to one decimal is 100000/dt and milliseconds is dt/10, both
+; divisions the Z180 has no instruction for. The card is sitting there with
+; the frame finished, and division is the one thing it is unarguably quicker
+; at, so it does them: four transfers and two divides, once a frame.
+SHOW_STATS:
+        LD      A, 14
+        LD      (STAGE), A
+        LD      HL, DT
+        LD      DE, CMD_LDW_0
+        LD      C, 2
+        CALL    FPU_FAST_LOAD_I
+        RET     C
+        LD      HL, HUNDK_F
+        LD      DE, CMD_LD_1
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        RET     C
+        LD      HL, TEN_F
+        LD      DE, CMD_LD_2
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        RET     C
+        LD      HL, SEQ_STAT
+        LD      B, 4
+        CALL    FPU_SEQ_RR_I
+        RET     C
+        LD      HL, STAT
+        LD      DE, CMD_STW_1
+        LD      C, 2
+        CALL    FPU_FAST_STORE_I
+        RET     C
+        LD      HL, STAT + 2
+        LD      DE, CMD_STW_0
+        LD      C, 2
+        CALL    FPU_FAST_STORE_I
+        RET     C
+        LD      HL, STAT
+        JP      _vidstat
+
+; PRMS - print the 32-bit total of tenths of a millisecond at HL as whole
+; milliseconds a frame. Divided on the card, for the same reason as above and
+; to save writing a second divide routine. The lock has been given back by
+; the time this runs, so it takes it again.
+PRMS:
+        PUSH    HL
+        CALL    FPU_LOCK_GET
+        POP     HL
+        JR      C, PRMS_ERR
+        LD      DE, CMD_LDL_0           ; the total, a 32-bit integer
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JR      C, PRMS_UNLOCK
+        LD      HL, FRAMES
+        LD      DE, CMD_LDW_1
+        LD      C, 2
+        CALL    FPU_FAST_LOAD_I
+        JR      C, PRMS_UNLOCK
+        LD      HL, SEQ_DIV10
+        LD      B, 1                    ; total / frames
+        CALL    FPU_SEQ_RR_I
+        JR      C, PRMS_UNLOCK
+        LD      HL, TEN_F
+        LD      DE, CMD_LD_1
+        LD      C, 4
+        CALL    FPU_FAST_LOAD_I
+        JR      C, PRMS_UNLOCK
+        LD      HL, SEQ_DIV10
+        LD      B, 2                    ; and then by ten, then truncated
+        CALL    FPU_SEQ_RR_I
+        JR      C, PRMS_UNLOCK
+        LD      HL, PRMSBUF
+        LD      DE, CMD_STW_0
+        LD      C, 2
+        CALL    FPU_FAST_STORE_I
+        JR      C, PRMS_UNLOCK
+        CALL    FPU_LOCK_PUT
+        LD      HL, (PRMSBUF)
+        LD      (NUM), HL
+        LD      HL, 0
+        LD      (NUM + 2), HL
+        LD      HL, NUM
+        JP      PRDEC32
+PRMS_UNLOCK:
+        CALL    FPU_LOCK_PUT
+PRMS_ERR:
+        LD      DE, MSG_QQ
+        JP      PRSTR
+
+; --- printing ---------------------------------------------------------------
+; Function 6, which does no keyboard polling, so Ctrl-C cannot warm boot out
+; from under the FPU lock.
+PRSTR:
+        LD      A, (DE)
+        CP      '$'
+        RET     Z
+        PUSH    DE
+        LD      E, A
+        LD      C, 6
+        CALL    CPMBD
+        POP     DE
+        INC     DE
+        JR      PRSTR
+
+PRCHR:
+        PUSH    DE
+        LD      E, A
+        LD      C, 6
+        CALL    CPMBD
+        POP     DE
+        RET
+
+PRHEX:
+        PUSH    AF
+        RRCA
+        RRCA
+        RRCA
+        RRCA
+        CALL    PRNIB
+        POP     AF
+PRNIB:
+        AND     00Fh
+        ADD     A, 030h
+        CP      03Ah
+        JR      C, PRCHR
+        ADD     A, 7
+        JR      PRCHR
+
+; PRDEC32 - print the 32-bit value at HL in decimal, no leading zeros.
+PRDEC32:
+        LD      DE, NUM
+        LD      BC, 4
+        LDIR
+        LD      IX, DIGITS
+        LD      C, 0
+PD32_1:
+        CALL    D10
+        ADD     A, '0'
+        LD      (IX + 0), A
+        INC     IX
+        INC     C
+        LD      HL, (NUM + 0)
+        LD      DE, (NUM + 2)
+        LD      A, H
+        OR      L
+        OR      D
+        OR      E
+        JR      NZ, PD32_1
+PD32_2:
+        DEC     IX                      ; built least significant first
+        LD      A, (IX + 0)
+        PUSH    BC
+        CALL    PRCHR
+        POP     BC
+        DEC     C
+        JR      NZ, PD32_2
+        RET
+
+; PRSECS - print the 32-bit count at HL as seconds, to one decimal place.
+; The card's timer counts tenths of a millisecond; ten thousand of them make
+; a second, so three digits come off and a point goes before the last one.
+PRSECS:
+        LD      DE, NUM
+        LD      BC, 4
+        LDIR
+        CALL    D10
+        CALL    D10
+        CALL    D10
+        LD      IX, DIGITS
+        LD      C, 0
+PS_LOOP:
+        CALL    D10
+        ADD     A, '0'
+        LD      (IX + 0), A
+        INC     IX
+        INC     C
+        LD      A, C
+        CP      1
+        JR      NZ, PS_MORE
+        LD      A, '.'
+        LD      (IX + 0), A
+        INC     IX
+        INC     C
+PS_MORE:
+        LD      HL, (NUM + 0)
+        LD      DE, (NUM + 2)
+        LD      A, H
+        OR      L
+        OR      D
+        OR      E
+        JR      NZ, PS_LOOP
+        LD      A, C
+        CP      2
+        JR      NZ, PS_OUT
+        LD      A, '0'
+        LD      (IX + 0), A
+        INC     IX
+        INC     C
+PS_OUT:
+        DEC     IX
+        LD      A, (IX + 0)
+        PUSH    BC
+        CALL    PRCHR
+        POP     BC
+        DEC     C
+        JR      NZ, PS_OUT
+        RET
+
+; D10 - NUM = NUM / 10, with the remainder in A. C survives, which the
+; callers above rely on to count digits.
+;
+; Shift and subtract, 32 times: the dividend moves left a bit at a time into
+; a running remainder, and wherever ten will go out of it, it goes and the
+; bit just vacated at the bottom becomes a one.
+D10:
+        PUSH    BC
+        PUSH    DE
+        LD      HL, 0                   ; the running remainder
+        LD      B, 32
+D10_1:
+        LD      A, (NUM + 0)            ; the dividend, one bit left
+        ADD     A, A
+        LD      (NUM + 0), A
+        LD      A, (NUM + 1)
+        ADC     A, A
+        LD      (NUM + 1), A
+        LD      A, (NUM + 2)
+        ADC     A, A
+        LD      (NUM + 2), A
+        LD      A, (NUM + 3)
+        ADC     A, A
+        LD      (NUM + 3), A
+        ADC     HL, HL                  ; the bit that fell off the top
+        LD      DE, 10                  ; LD leaves the flags alone, so the
+        OR      A                       ; carry above is still the one meant
+        SBC     HL, DE
+        JR      NC, D10_2
+        ADD     HL, DE                  ; it would not go
+        JR      D10_3
+D10_2:
+        LD      A, (NUM + 0)            ; it went: a one at the bottom
+        OR      1
+        LD      (NUM + 0), A
+D10_3:
+        DJNZ    D10_1
+        LD      A, L                    ; always under ten
+        POP     DE
+        POP     BC
+        RET
+
+; ============================================================================
+; The command word runs. Most significant byte first, as FPU_SEQ_RR reads
+; them. Each line says what the chip is left holding.
+; ============================================================================
+
+SEQ_TRIG:                               ; once a frame
+        DEFB    002h, 0B4h              ; FSINCOS.X FP0, FP4:FP5   sin a, cos a
+        DEFB    007h, 0B6h              ; FSINCOS.X FP1, FP6:FP7   sin b, cos b
+
+SEQ_ROTY:                               ; x1 = x*ca + z*sa, z1 = z*ca - x*sa
+        DEFB    001h, 080h              ; FMOVE.X FP0, FP3     keep a copy of x
+        DEFB    008h, 080h              ; FMOVE.X FP2, FP1     and one of z
+        DEFB    010h, 023h              ; FMUL.X  FP4, FP0     x*ca
+        DEFB    014h, 0A3h              ; FMUL.X  FP5, FP1     z*sa
+        DEFB    004h, 022h              ; FADD.X  FP1, FP0     FP0 = x1
+        DEFB    011h, 023h              ; FMUL.X  FP4, FP2     z*ca
+        DEFB    015h, 0A3h              ; FMUL.X  FP5, FP3     x*sa
+        DEFB    00Dh, 028h              ; FSUB.X  FP3, FP2     FP2 = z1
+
+SEQ_ROTX1:                              ; z1' = z1*cb + y*sb
+        DEFB    009h, 080h              ; FMOVE.X FP2, FP3     keep a copy of z1
+        DEFB    019h, 023h              ; FMUL.X  FP6, FP2     z1*cb
+        DEFB    01Dh, 0A3h              ; FMUL.X  FP7, FP3     z1*sb, kept
+        DEFB    01Ch, 0A3h              ; FMUL.X  FP7, FP1     y*sb
+        DEFB    005h, 022h              ; FADD.X  FP1, FP2     FP2 = z1'
+
+SEQ_ROTX2:                              ; y1 = y*cb - z1*sb, y freshly reloaded
+        DEFB    018h, 0A3h              ; FMUL.X  FP6, FP1     y*cb
+        DEFB    00Ch, 0A8h              ; FSUB.X  FP3, FP1     FP1 = y1
+
+SEQ_PROJ1:
+        DEFB    009h, 0A2h              ; FADD.X  FP2, FP3     FP3 = DIST + z1'
+
+SEQ_PROJ2:                              ; w, then the two screen coordinates
+        DEFB    00Dh, 020h              ; FDIV.X  FP3, FP2     FP2 = SCALE/(DIST+z1)
+        DEFB    008h, 023h              ; FMUL.X  FP2, FP0     x1*w
+        DEFB    008h, 0A3h              ; FMUL.X  FP2, FP1     y1*w
+        DEFB    000h, 003h              ; FINTRZ.X FP0, FP0    toward zero, as C
+        DEFB    004h, 083h              ; FINTRZ.X FP1, FP1
+
+SEQ_NZ:                                 ; the normal's z, and the sign test
+        DEFB    001h, 0A8h              ; FSUB.X  FP0, FP3     ux
+        DEFB    006h, 028h              ; FSUB.X  FP1, FP4     uy
+        DEFB    003h, 028h              ; FSUB.X  FP0, FP6     vx
+        DEFB    007h, 0A8h              ; FSUB.X  FP1, FP7     vy
+        DEFB    00Dh, 000h              ; FMOVE.X FP3, FP2     ux
+        DEFB    01Dh, 023h              ; FMUL.X  FP7, FP2     ux*vy
+        DEFB    012h, 080h              ; FMOVE.X FP4, FP5     uy
+        DEFB    01Ah, 0A3h              ; FMUL.X  FP6, FP5     uy*vx
+        DEFB    015h, 028h              ; FSUB.X  FP5, FP2     FP2 = nz
+        DEFB    008h, 03Ah              ; FTST.X  FP2          codes from nz
+
+SEQ_SHADE1:                             ; the other two components, then len^2
+        DEFB    000h, 0A8h              ; FSUB.X  FP0, FP1     uz
+        DEFB    002h, 0A8h              ; FSUB.X  FP0, FP5     vz
+        DEFB    010h, 000h              ; FMOVE.X FP4, FP0     uy
+        DEFB    014h, 023h              ; FMUL.X  FP5, FP0     uy*vz
+        DEFB    007h, 0A3h              ; FMUL.X  FP1, FP7     uz*vy
+        DEFB    01Ch, 028h              ; FSUB.X  FP7, FP0     FP0 = nx
+        DEFB    000h, 023h              ; FMUL.X  FP0, FP0     nx^2
+        DEFB    018h, 0A3h              ; FMUL.X  FP6, FP1     uz*vx
+        DEFB    00Eh, 0A3h              ; FMUL.X  FP3, FP5     ux*vz
+        DEFB    014h, 0A8h              ; FSUB.X  FP5, FP1     FP1 = ny
+        DEFB    004h, 0A3h              ; FMUL.X  FP1, FP1     ny^2
+        DEFB    004h, 022h              ; FADD.X  FP1, FP0     nx^2 + ny^2
+        DEFB    008h, 080h              ; FMOVE.X FP2, FP1     nz
+        DEFB    004h, 0A3h              ; FMUL.X  FP1, FP1     nz^2
+        DEFB    004h, 022h              ; FADD.X  FP1, FP0     FP0 = len^2
+
+SEQ_SHADE2:                             ; length, then how squarely it faces
+        DEFB    000h, 004h              ; FSQRT.X FP0, FP0     len
+        DEFB    009h, 01Ah              ; FNEG.X  FP2, FP2     -nz
+        DEFB    001h, 020h              ; FDIV.X  FP0, FP2     -nz/len
+        DEFB    005h, 023h              ; FMUL.X  FP1, FP2     * (NSHADE-1)
+        DEFB    009h, 003h              ; FINTRZ.X FP2, FP2
+
+SEQ_STAT:                               ; frames a second x10, and ms a frame
+        DEFB    000h, 0A0h              ; FDIV.X  FP0, FP1     100000/dt
+        DEFB    008h, 020h              ; FDIV.X  FP2, FP0     dt/10
+        DEFB    004h, 083h              ; FINTRZ.X FP1, FP1
+        DEFB    000h, 003h              ; FINTRZ.X FP0, FP0
+
+SEQ_DIV10:                              ; FP0 / FP1, then truncate
+        DEFB    004h, 020h              ; FDIV.X  FP1, FP0
+        DEFB    000h, 003h              ; FINTRZ.X FP0, FP0
+
+SEQ_WIND:                               ; the angles, one step on
+        DEFB    004h, 022h              ; FADD.X  FP1, FP0     a + step
+        DEFB    00Dh, 022h              ; FADD.X  FP3, FP2     b + step
+
+SEQ_CMPA:
+        DEFB    010h, 038h              ; FCMP.X  FP4, FP0     a against 2pi
+SEQ_SUBA:
+        DEFB    010h, 028h              ; FSUB.X  FP4, FP0     a - 2pi
+SEQ_CMPB:
+        DEFB    011h, 038h              ; FCMP.X  FP4, FP2     b against 2pi
+SEQ_SUBB:
+        DEFB    011h, 028h              ; FSUB.X  FP4, FP2     b - 2pi
+
+; --- constants, as the four bytes the chip reads, least significant first ---
+DIST_F:  DEFB   000h, 000h, 080h, 040h  ; 4.0
+SCALE_F: DEFB   000h, 000h, 0BEh, 043h  ; 380.0
+SHADE_F: DEFB   000h, 000h, 040h, 041h  ; 12.0, the top of the ramp
+HUNDK_F: DEFB   000h, 050h, 0C3h, 047h  ; 100000.0
+TEN_F:   DEFB   000h, 000h, 020h, 041h  ; 10.0
+TWOPI_F: DEFB   0DBh, 00Fh, 0C9h, 040h  ; 6.2831855, a full turn
+STEP_A:  DEFB   00Ah, 0D7h, 0A3h, 03Dh  ; 0.08
+STEP_B:  DEFB   0CDh, 0CCh, 04Ch, 03Dh  ; 0.05
+
+MSG_HELLO:  DEFB 13,10,"Rotating solid on the MC68882: 80 faces.",13,10,"Escape stops it.",13,10,"$"
+MSG_FRAMES: DEFB 13,10,"frames: $"
+MSG_TIME:   DEFB 13,10,"time:   $"
+MSG_SECS:   DEFB " seconds",13,10,"$"
+MSG_NOFPU:  DEFB 13,10,"No FPU answered. Is the card in?",13,10,"$"
+MSG_NOVID:  DEFB 13,10,"No Xosera answered.",13,10,"$"
+MSG_FERR:   DEFB 13,10,"FPU error $$"
+MSG_STAGE:  DEFB " at stage $$"
+MSG_PER:    DEFB 13,10,"that is: $"
+MSG_MSF:    DEFB " ms a frame",13,10,"$"
+MSG_WHERE:  DEFB 13,10,"where a frame goes, ms:",13,10,"$"
+MSG_W1:     DEFB "  rotate and project 42 vertices: $"
+MSG_W2:     DEFB 13,10,"  shade and fill 80 faces:        $"
+MSG_W3:     DEFB 13,10,"    of which, filling them:       $"
+MSG_W4:     DEFB 13,10,"    so the shading arithmetic:    $"
+MSG_QQ:     DEFB "??$"
+MSG_NL:     DEFB 13,10,"$"
+TITLE_F:    DEFB "Rotating solid   320x240 4bpp    MC68882 FPU", 0
+
+SAVESP:  DEFW   0
+STAGE:   DEFB   0
+ANG_A:   DEFS   4
+ANG_B:   DEFS   4
+PSX:     DEFW   0
+PSY:     DEFW   0
+PSZ:     DEFW   0
+PRX:     DEFW   0
+PRY:     DEFW   0
+PRZ:     DEFW   0
+PPX:     DEFW   0
+PPY:     DEFW   0
+PFACE:   DEFW   0
+VCOUNT:  DEFB   0
+FCOUNT:  DEFB   0
+FA:      DEFB   0
+FB:      DEFB   0
+FC:      DEFB   0
+DRAWN:   DEFW   0
+FRAMES:  DEFW   0
+DT:      DEFW   0
+TOTAL:   DEFS   4
+T_FRAME: DEFW   0
+T_VERT:  DEFW   0
+T_FACE:  DEFW   0
+T_DRAW:  DEFW   0
+ACC_VERT: DEFS  4
+ACC_FACE: DEFS  4
+ACC_FILL: DEFS  4
+PRMSBUF: DEFS   4
+SCRATCH: DEFS   4
+STAT:    DEFS   4
+TRI:     DEFS   14
+FRAMES32: DEFS  4
+NUM:     DEFS   4
+DIGITS:  DEFS   12
+
+SIM_SHADE: DEFS NFACE                   ; which shade each face got, 0 if none
+RX:      DEFS   NVERT * 4
+RY:      DEFS   NVERT * 4
+RZ:      DEFS   NVERT * 4
+SPX:      DEFS   NVERT * 2
+SPY:      DEFS   NVERT * 2
+
+        INCLUDE "mc68882_f32.asm"
+        INCLUDE "cube3d_vid.asm"

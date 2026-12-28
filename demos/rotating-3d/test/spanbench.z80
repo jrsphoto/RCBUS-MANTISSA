@@ -1,0 +1,294 @@
+; Time the filling path on the board, piece by piece.
+;
+; Measuring a frame three ways said the filling costs about 190 us a run,
+; where adding up what it does says about 74. One of those is wrong and
+; guessing which has already cost an evening, so this counts each piece.
+;
+; Everything is drawn into buffer 1, which is never displayed.
+
+SBBDOS  EQU     0005h
+XTIMER  EQU     0A4h                    ; the card's own 0.1 ms counter
+
+        ORG     00100h
+
+        LD      SP, SB_STACK            ; its own, not $FF00: up there is the
+                                        ; system is, and writing over it is what
+                                        ; wedged the first run of this
+        CALL    XO_INIT
+        JP      C, SB_NONE
+        LD      A, XO_MODE_4BPP2
+        CALL    XO_MODE_SET
+        JP      C, SB_NONE
+        CALL    XO_MODE_SHOW
+        LD      A, 1
+        CALL    XO_DRAW_TO
+        CALL    XO_PIXEL_ON
+        CALL    XO_SPAN_SETUP
+        JP      C, SB_NONE
+        LD      A, 5
+        CALL    XO_SPAN_COLOUR
+
+        LD      HL, M_HEAD
+        CALL    SPRSTR
+
+        ; --- an empty loop, so the loop itself can be taken off the rest ---
+        LD      HL, M_LOOP
+        CALL    SPRSTR
+        CALL    T_START
+        LD      BC, 1000
+SB_L1:  PUSH    BC
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, SB_L1
+        CALL    T_STOP
+
+        ; --- one register write ---
+        LD      HL, M_XRWR
+        CALL    SPRSTR
+        CALL    T_START
+        LD      BC, 1000
+SB_L2:  PUSH    BC
+        LD      HL, XR_BLIT_LINES
+        LD      DE, 0
+        CALL    XO_XR_WR
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, SB_L2
+        CALL    T_STOP
+
+        ; --- one status read, which is what XO_BLIT_READY spins on ---
+        LD      HL, M_STAT
+        CALL    SPRSTR
+        CALL    T_START
+        LD      BC, 1000
+SB_L3:  PUSH    BC
+        CALL    XO_BLIT_READY
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, SB_L3
+        CALL    T_STOP
+
+        ; --- ten raw port writes with one lock, which is exactly what a run
+        ;     sends to the card: one XR address and four data words. This is
+        ;     the floor XO_SPAN cannot go below, so it says how much of a run
+        ;     is the card and how much is the Z180 working out what to send.
+        LD      HL, M_PORTS
+        CALL    SPRSTR
+        CALL    T_START
+        LD      BC, 1000
+SB_L3B: PUSH    BC
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+                XOR     A
+                OUT     (0A8h), A
+                LD      A, XR_BLIT_LINES & 0FFh
+                OUT     (0A9h), A
+                XOR     A
+                OUT     (0AAh), A
+                OUT     (0ABh), A
+                OUT     (0AAh), A
+                OUT     (0ABh), A
+                OUT     (0AAh), A
+                OUT     (0ABh), A
+                OUT     (0AAh), A
+                OUT     (0ABh), A
+        POP     AF
+        CALL    XO_EXIT_CRIT
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, SB_L3B
+        CALL    T_STOP
+
+        ; --- the lock on its own, so it can be taken off the ten above ---
+        LD      HL, M_LOCK
+        CALL    SPRSTR
+        CALL    T_START
+        LD      BC, 1000
+SB_L3C: PUSH    BC
+        CALL    XO_ENTER_CRIT
+        CALL    XO_EXIT_CRIT
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, SB_L3C
+        CALL    T_STOP
+
+        ; --- a whole run, 40 pixels wide, same row every time ---
+        LD      HL, M_SPAN
+        CALL    SPRSTR
+        CALL    T_START
+        LD      BC, 1000
+SB_L4:  PUSH    BC
+        LD      HL, 100
+        LD      DE, 139
+        LD      B, 60
+        CALL    XO_SPAN
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, SB_L4
+        CALL    T_STOP
+
+        ; --- a run with the row's address handed in, which is what a
+        ;     polygon filler does: it already knows it ---
+        LD      HL, M_SPAND
+        CALL    SPRSTR
+        LD      HL, 60
+        CALL    XO_ROW_ADDR
+        LD      (SB_BASE), HL
+        CALL    T_START
+        LD      BC, 1000
+SB_L5:  PUSH    BC
+        LD      HL, 100
+        LD      DE, 139
+        LD      BC, (SB_BASE)
+        CALL    XO_SPAN_D
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, SB_L5
+        CALL    T_STOP
+
+        ; --- a whole triangle, about 36 runs of it ---
+        LD      HL, M_TRI
+        CALL    SPRSTR
+        CALL    T_START
+        LD      BC, 100
+SB_L6:  PUSH    BC
+        LD      HL, SB_TRI
+        CALL    _vidtri
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, SB_L6
+        CALL    T_STOP
+        LD      HL, M_TRIN
+        CALL    SPRSTR
+
+        CALL    XO_BLIT_WAIT
+        CALL    _vidend
+        LD      HL, M_DONE
+        CALL    SPRSTR
+        RST     0
+
+SB_NONE:
+        LD      HL, M_NONE
+        CALL    SPRSTR
+        RST     0
+
+; T_START / T_STOP - the card's timer, printed as tenths of a ms.
+T_START:
+        IN      A, (XTIMER)             ; reading the high byte latches the low
+        LD      H, A
+        IN      A, (XTIMER + 1)
+        LD      L, A
+        LD      (T_T0), HL
+        RET
+
+T_STOP:
+        IN      A, (XTIMER)
+        LD      H, A
+        IN      A, (XTIMER + 1)
+        LD      L, A
+        LD      DE, (T_T0)
+        OR      A
+        SBC     HL, DE
+        CALL    SPRDEC
+        LD      HL, M_EOL
+        JP      SPRSTR
+
+; SPRDEC - HL in decimal, no leading zeros.
+SPRDEC:
+        LD      DE, -10000
+        LD      A, 0
+        CALL    SPD_D
+        LD      DE, -1000
+        CALL    SPD_D
+        LD      DE, -100
+        CALL    SPD_D
+        LD      DE, -10
+        CALL    SPD_D
+        LD      A, L
+        ADD     A, 030h
+        JP      SPRCH
+SPD_D:
+        PUSH    AF
+        LD      A, 02Fh
+SPD_1:   INC     A
+        ADD     HL, DE
+        JR      C, SPD_1
+        OR      A
+        SBC     HL, DE
+        LD      C, A
+        POP     AF
+        CP      0
+        JR      NZ, SPD_O
+        LD      A, C
+        CP      030h
+        LD      A, 0
+        RET     Z
+SPD_O:   LD      A, C
+        PUSH    AF
+        CALL    SPRCH
+        POP     AF
+        LD      A, 1
+        RET
+
+; SPRCH / SPRSTR - BDOS function 6, which does not poll for Ctrl-C.
+SPRCH:
+        PUSH    HL
+        PUSH    DE
+        PUSH    BC
+        PUSH    AF
+        LD      E, A
+        LD      C, 6
+        CALL    SBBDOS
+        POP     AF
+        POP     BC
+        POP     DE
+        POP     HL
+        RET
+
+SPRSTR:
+        LD      A, (HL)
+        OR      A
+        RET     Z
+        INC     HL
+        PUSH    HL
+        CALL    SPRCH
+        POP     HL
+        JR      SPRSTR
+
+          DEFS 128                      ; the stack this program runs on
+SB_STACK:
+T_T0:     DEFW 0
+SB_BASE:  DEFW 0
+SB_TRI:   DEFW 140, 100, 180, 118, 150, 136, 5
+
+M_HEAD:   DEFB 13,10,"Filling, 1000 of each, tenths of a ms:",13,10,0
+M_LOOP:   DEFB "  empty loop         ",0
+M_XRWR:   DEFB "  one XR register    ",0
+M_STAT:   DEFB "  one blit-ready     ",0
+M_PORTS:  DEFB "  ten ports + lock   ",0
+M_LOCK:   DEFB "  the lock alone     ",0
+M_SPAN:   DEFB "  one run, same row  ",0
+M_SPAND:  DEFB "  run, address given ",0
+M_TRI:    DEFB "  100 triangles      ",0
+M_TRIN:   DEFB "  (about 36 runs each)",13,10,0
+M_DONE:   DEFB "done",13,10,0
+M_NONE:   DEFB "no Xosera, or no blitter",13,10,0
+M_EOL:    DEFB 13,10,0
+
+        INCLUDE "cube3d_vid.asm"

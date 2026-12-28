@@ -1,0 +1,995 @@
+; ============================================================================
+; mandel_gfx.z80 - Mandelbrot on the MC68882, 320x240 on the Xosera card.
+;
+; The deep zoom. The same register-resident kernel as mandel_gfx.z80 with the
+; three operand loads widened from single to double, which is all the chip
+; needs: everything inside FP0 to FP7 was already 80-bit extended, so the only
+; thing that changes is the eight bytes that cross the bus once a pixel and
+; once a row. Measured on the board, a step costs 203 us here against 230 us
+; for the single-precision version, so the extra precision is free.
+;
+; At this width single precision cannot tell one pixel from the next anywhere
+; on the row, which is the whole point: the same view in software float is
+; flat blocks. src/gen_deep.py works that out and says so in the data file
+; it writes.
+;
+; The same register-resident kernel as mandel_fpu.z80: the whole pixel stays
+; inside FP0 to FP7, thirteen register-to-register command words an iteration,
+; two bytes each to the Command CIR and not one operand byte. The Z180 does no
+; floating point at all. What is new here is where the answer goes: an
+; iteration count becomes a colour index, a row of them is built in RAM, and
+; the finished row is streamed to the card in one go.
+;
+;   FP0 zr          FP4 scratch: zr^2, then the magnitude, then zr_new
+;   FP1 zi          FP5 zi^2
+;   FP2 cr          FP6 4.0, the escape radius squared, built once per image
+;   FP3 ci          FP7 the x step, loaded once per image
+;
+; cr advances on the chip with one command word, so the only operand traffic
+; is two transfers a row rather than two a pixel.
+;
+; It saves every video register it changes and puts them all back on exit,
+; along with palette A, so the machine's own console comes back.
+;
+; Built as a CP/M .COM. With -DSIM it renders three rows across the middle,
+; which is enough to prove the plumbing under z88dk-ticks.
+; ============================================================================
+        ORG     0100h
+
+        JP      START                   ; CP/M enters at $0100, so this must
+                                        ; be the first byte the file emits:
+                                        ; the data below would otherwise run
+                                        ; as instructions
+IFDEF SIM
+        INCLUDE "mandel_deep_data_sim.inc"
+ELSE
+        INCLUDE "mandel_deep_data.inc"
+ENDIF
+
+IFDEF SIM
+        DEFC   BDOS = SIMRET            ; the simulator has no BDOS
+ELSE
+        DEFC   BDOS = 0005h
+ENDIF
+
+; Per-image setup. FMOVECR 1.0 into FP6, double it twice to make 4.0.
+
+SIMRET: RET                             ; stands in for BDOS in the simulator
+
+START:
+        LD      (SAVESP), SP
+IFNDEF SIM
+        LD      HL, GRID + (GCOLS / 2) * (GROWS / 2)
+        LD      DE, (0006h)             ; where CP/M itself begins
+        OR      A
+        SBC     HL, DE                  ; the grid has to end below it, or
+        JP      NC, ERR_NOROOM          ; it would write over the system
+ENDIF
+        CALL    _fpu_start
+        LD      A, L
+        OR      A
+        JP      NZ, ERR_NOFPU
+        CALL    XO_INIT
+        JP      C, ERR_NOVID
+
+; --- keep every video register this is about to change
+        LD      HL, XR_PA_GFX_CTRL
+        CALL    XO_XR_RD
+        LD      (SV_GFX), DE
+        LD      HL, XR_PA_TILE_CTRL
+        CALL    XO_XR_RD
+        LD      (SV_TILE), DE
+        LD      HL, XR_PA_DISP_ADDR
+        CALL    XO_XR_RD
+        LD      (SV_DISP), DE
+        LD      HL, XR_PA_LINE_LEN
+        CALL    XO_XR_RD
+        LD      (SV_LLEN), DE
+        LD      HL, XR_PB_GFX_CTRL
+        CALL    XO_XR_RD
+        LD      (SV_PBGFX), DE
+        LD      HL, XR_PB_TILE_CTRL
+        CALL    XO_XR_RD
+        LD      (SV_PBTILE), DE
+        LD      HL, XR_PB_DISP_ADDR
+        CALL    XO_XR_RD
+        LD      (SV_PBDISP), DE
+        LD      HL, XR_PB_LINE_LEN
+        CALL    XO_XR_RD
+        LD      (SV_PBLLEN), DE
+
+        LD      A, XO_MODE_8BPP
+        CALL    XO_MODE_SET
+        JP      C, ERR_VID
+        LD      HL, XR_COLOR_A_ADDR
+        LD      IX, PAL_SRC
+        LD      BC, 256
+        CALL    XO_XR_BLOCK
+        JP      C, ERR_VID
+        LD      DE, 0
+        CALL    XO_CLEAR
+        JP      C, ERR_VID
+
+        LD      HL, 0                   ; the overlay, at its default address
+        CALL    XO_TEXT_ON
+        JP      C, ERR_VID
+        LD      A, 00Fh
+        CALL    XO_TEXT_COLOUR
+        LD      D, 0
+        LD      E, 1
+        CALL    XO_TEXT_AT
+        LD      HL, OVL_TITLE
+        CALL    XO_TEXT_STR
+        LD      HL, GROWS               ; the progress line's "of 240"
+        LD      DE, PRG_TOT
+        CALL    PUT3
+
+        LD      DE, MSG_HDR
+        CALL    PRSTR
+        LD      HL, MAXITER
+        CALL    PRDEC16
+        LD      DE, MSG_HDR2
+        CALL    PRSTR
+
+        CALL    FPU_LOCK_GET            ; held for the whole image; it is a
+        JP      C, ERR_FPU              ; flag, not an interrupt mask
+
+; --- per image: FP6 = 4.0, FP7 = x_step
+        LD      A, 1
+        LD      (STAGE), A
+        LD      HL, SEQ_INIT
+        LD      B, 3
+        CALL    FPU_SEQ_RR_I
+        JP      C, ERR_FPU
+        CALL    TICKZERO
+        XOR     A
+        LD      (PASSNO), A
+        LD      HL, 0
+        LD      (ROWNO), HL
+        JP      PASSLOOP
+
+; ============================ the passes ====================================
+; Four passes, coarse to fine, and no point is ever iterated twice.
+;
+; The picture is 320x240, but the first three passes work in a 160x120 grid
+; held in memory, one byte a cell. Pass 1 fills every fourth cell each way
+; and paints each as an 8x8 block, so a sixty-fourth of the work puts a whole
+; recognisable picture on the screen. Passes 2 and 3 fill in between, each
+; skipping the cells the pass before already did. Pass 4 works at full
+; resolution and takes every even pixel of every even row straight out of the
+; grid, computing only the three quarters that are new.
+;
+; 1,200 + 3,600 + 14,400 + 57,600 = 76,800, which is 320 x 240 exactly. The
+; progressive render is free: it changes the order, not the amount. What it
+; buys is a complete picture in about a sixtieth of the time, sharpening
+; while you watch, and an Escape that leaves a real picture on the screen
+; rather than half of one.
+;
+; The chip advances cr along the row itself, so each pass loads its own step
+; into FP7: eight pixels' worth, then four, then two, then one.
+
+PASSLOOP:
+        LD      A, (PASSNO)
+        CP      3
+        JP      Z, PASS4                ; the last pass differs enough
+
+        LD      E, A
+        LD      D, 0
+        LD      HL, PASSTAB
+        ADD     HL, DE
+        ADD     HL, DE
+        ADD     HL, DE
+        LD      A, (HL)
+        LD      (GSTEP), A              ; cells between computed cells
+        INC     HL
+        LD      A, (HL)
+        LD      (GBLK), A               ; screen pixels a cell covers
+        INC     HL
+        LD      A, (HL)
+        LD      (GSKIP), A              ; what the pass before already did
+
+        XOR     A
+        LD      (GY), A
+
+PGROW:
+        CALL    TICKADD
+        LD      A, (GY)                 ; grid row gy is screen row 2*gy
+        LD      L, A
+        LD      H, 0
+        ADD     HL, HL
+        LD      (PRG_ROW), HL
+        CALL    PROGRESS
+        LD      A, (GY)                 ; grid row gy is screen row 2*gy, and
+        LD      L, A                    ; the ci table has eight bytes a row
+        LD      H, 0
+        ADD     HL, HL
+        ADD     HL, HL
+        ADD     HL, HL
+        ADD     HL, HL
+        LD      DE, CI_TAB
+        ADD     HL, DE
+        CALL    LDROW
+
+        CALL    GROWADR
+        LD      (GPTR), HL
+        XOR     A
+        LD      (GX), A
+
+PGCELL:
+        LD      A, (GSKIP)
+        OR      A
+        JR      Z, PGDO                 ; pass 1 computes every cell
+        LD      B, A                    ; the step is a power of two, so one
+        DEC     B                       ; less than it is the mask to test
+        LD      A, (GX)
+        AND     B
+        JR      NZ, PGDO
+        LD      A, (GY)
+        AND     B
+        JR      Z, PGNEXT               ; on the old grid: already computed
+
+PGDO:
+        CALL    LDCR
+        CALL    PIXEL
+        LD      HL, (GPTR)
+        LD      (HL), A
+
+PGNEXT:
+        CALL    ADVCR                   ; step past it either way
+        LD      A, (GSTEP)
+        LD      C, A
+        LD      B, 0
+        LD      HL, (GPTR)
+        ADD     HL, BC
+        LD      (GPTR), HL
+        LD      A, (GX)
+        ADD     A, C
+        LD      (GX), A
+        CP      GCOLS / 2
+        JR      C, PGCELL
+
+        CALL    PGBLIT
+        CALL    PGTICK
+        JP      Z, PFINISH
+
+        LD      A, (GY)
+        LD      HL, GSTEP
+        ADD     A, (HL)
+        LD      (GY), A
+        CP      GROWS / 2
+        JP      C, PGROW
+
+        LD      A, (PASSNO)
+        INC     A
+        LD      (PASSNO), A
+        LD      DE, MSG_PASS
+        CALL    PRSTR
+        JP      PASSLOOP
+
+; ---- pass 4: full resolution, taking what it can from the grid ------------
+PASS4:
+        LD      A, 1
+        LD      (GBLK), A
+        LD      HL, 0
+        LD      (ROWNO), HL
+P4ROW:
+        CALL    TICKADD
+        LD      HL, (ROWNO)
+        LD      (PRG_ROW), HL
+        CALL    PROGRESS
+        LD      HL, (ROWNO)
+        ADD     HL, HL
+        ADD     HL, HL
+        ADD     HL, HL
+        LD      DE, CI_TAB
+        ADD     HL, DE
+        CALL    LDROW
+
+        LD      HL, (ROWNO)             ; the grid row beneath this one
+        SRL     H
+        RR      L
+        LD      A, L
+        LD      (GY), A
+        CALL    GROWADR
+        LD      (GPTR), HL
+        LD      HL, ROWBUF
+        LD      (BUFPTR), HL
+        LD      HL, GCOLS
+        LD      (COLCNT), HL
+        XOR     A
+        LD      (GX), A
+P4PIX:
+        LD      A, (ROWNO)              ; an odd screen row is all new
+        AND     1
+        JR      NZ, P4NEW
+        LD      A, (GX)                 ; and so is an odd column
+        AND     1
+        JR      NZ, P4NEW
+        LD      HL, (GPTR)              ; even and even: it is in the grid
+        LD      A, (HL)
+        INC     HL
+        LD      (GPTR), HL
+        JR      P4PUT
+P4NEW:
+        CALL    LDCR
+        CALL    PIXEL
+P4PUT:
+        LD      HL, (BUFPTR)
+        LD      (HL), A
+        INC     HL
+        LD      (BUFPTR), HL
+        CALL    ADVCR
+        LD      A, (GX)
+        INC     A
+        LD      (GX), A
+        LD      HL, (COLCNT)
+        DEC     HL
+        LD      (COLCNT), HL
+        LD      A, L                    ; the clock, every 32 pixels
+        AND     01Fh
+        CALL    Z, TICK_SPIN
+        LD      HL, (COLCNT)
+        LD      A, H
+        OR      L
+        JP      NZ, P4PIX
+
+        CALL    TICKADD
+        LD      DE, (ROWNO)
+        LD      HL, ROWBUF
+        CALL    XO_ROW_BLIT
+        JP      C, ERR_VID
+        CALL    PGTICK
+        JP      Z, PFINISH
+        LD      HL, (ROWNO)
+        INC     HL
+        LD      (ROWNO), HL
+        LD      DE, GROWS
+        OR      A
+        SBC     HL, DE
+        JP      NZ, P4ROW
+        JP      FINISH
+
+PFINISH:
+        LD      A, 1
+        LD      (WASCAN), A
+        JP      FINISH
+
+; ============================ one pixel =====================================
+; The kernel is shared with the boundary tracer; see mandel_kernel.inc for
+; what the host has to provide.
+        INCLUDE "mandel_kernel.inc"
+
+; ADVCR - move the column pointer on by this pass's spacing. Eight bytes a
+; column, and GBLK columns between one computed point and the next.
+ADVCR:
+        PUSH    AF
+        PUSH    BC
+        PUSH    DE
+        PUSH    HL
+        LD      HL, (CRPTR)
+        LD      A, (GBLK)
+        LD      B, A
+        LD      DE, 8
+ADV1:
+        ADD     HL, DE
+        DJNZ    ADV1
+        LD      (CRPTR), HL
+        POP     HL
+        POP     DE
+        POP     BC
+        POP     AF
+        RET
+
+; LDROW - HL points at this row's ci. Put it in FP3 and send the column
+; pointer back to the left edge of the picture.
+LDROW:
+        LD      DE, CMD_LD_CI3
+        LD      C, 8
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        LD      HL, CR_TAB
+        LD      (CRPTR), HL
+        RET
+
+; LDCR - FP2 = the cr the column pointer is resting on.
+LDCR:
+        LD      HL, (CRPTR)
+        LD      DE, CMD_LD_CR2
+        LD      C, 8
+        CALL    FPU_FAST_LOAD_I
+        JP      C, ERR_FPU
+        RET
+
+; GROWADR - HL = GRID + GY * 160, the first cell of a grid row.
+GROWADR:
+        LD      A, (GY)
+        LD      L, A
+        LD      H, 0
+        ADD     HL, HL                  ; 2
+        ADD     HL, HL                  ; 4
+        ADD     HL, HL                  ; 8
+        ADD     HL, HL                  ; 16
+        ADD     HL, HL                  ; 32
+        LD      D, H
+        LD      E, L
+        ADD     HL, HL                  ; 64
+        ADD     HL, HL                  ; 128
+        ADD     HL, DE                  ; 160
+        LD      DE, GRID
+        ADD     HL, DE
+        RET
+
+; PGBLIT - paint the screen rows that grid row GY covers: each cell stretched
+; GBLK pixels across, and the row repeated GBLK times down.
+PGBLIT:
+        CALL    GROWADR
+        LD      DE, ROWBUF
+        LD      A, (GSTEP)
+        LD      C, A
+        LD      B, 0
+        LD      A, GCOLS / 2
+PGB_X:
+        PUSH    AF
+        LD      A, (HL)
+        PUSH    HL
+        LD      H, A
+        LD      A, (GBLK)
+        LD      L, A
+PGB_W:
+        LD      A, H
+        LD      (DE), A
+        INC     DE
+        DEC     L
+        JR      NZ, PGB_W
+        POP     HL
+        ADD     HL, BC
+        POP     AF
+        SUB     C
+        JR      NZ, PGB_X
+
+        LD      A, (GY)
+        LD      L, A
+        LD      H, 0
+        ADD     HL, HL
+        LD      (SCRROW), HL
+        LD      A, (GBLK)
+        LD      (BLKN), A
+PGB_Y:
+        LD      HL, GROWS               ; a coarse pass's last grid row can
+        LD      DE, (SCRROW)            ; reach past the bottom of the screen
+        OR      A
+        SBC     HL, DE
+        JR      Z, PGB_DONE
+        JR      C, PGB_DONE
+        LD      DE, (SCRROW)
+        LD      HL, ROWBUF
+        CALL    XO_ROW_BLIT
+        JP      C, ERR_VID
+        LD      HL, (SCRROW)
+        INC     HL
+        LD      (SCRROW), HL
+        LD      HL, BLKN
+        DEC     (HL)
+        JR      NZ, PGB_Y
+PGB_DONE:
+        RET
+
+; PROGRESS - say on the screen which pass is running and how far down it has
+; got. Worth the few bytes: through the last pass only every other pixel of
+; every other row changes, so a working program looks like a stopped one.
+PROGRESS:
+        LD      A, (PASSNO)
+        INC     A
+        ADD     A, '0'
+        LD      (PRG_PASS), A
+        LD      HL, (PRG_ROW)
+        LD      DE, PRG_AT
+        CALL    PUT3
+        LD      D, 0
+        LD      E, 2
+        CALL    XO_TEXT_AT
+        LD      HL, MSG_PROG
+        CALL    XO_TEXT_STR
+        RET
+
+; TICK_SPIN - the clock, and a turning bar so the screen shows it is alive
+; even while a row is taking six seconds.
+TICK_SPIN:
+        CALL    TICKADD
+        LD      HL, SPINIX
+        LD      A, (HL)
+        INC     A
+        AND     3
+        LD      (HL), A
+        LD      E, A
+        LD      D, 0
+        LD      HL, SPINCH
+        ADD     HL, DE
+        LD      A, (HL)
+        LD      (SPINBUF), A
+        LD      D, 30
+        LD      E, 2
+        CALL    XO_TEXT_AT
+        LD      HL, SPINBUF
+        CALL    XO_TEXT_STR
+        RET
+
+; PUT3 - HL (0 to 999) as three digits at DE.
+PUT3:
+        LD      B, 0
+PUT3_H:
+        LD      A, H
+        OR      A
+        JR      NZ, PUT3_HS
+        LD      A, L
+        CP      100
+        JR      C, PUT3_HW
+PUT3_HS:
+        LD      A, L
+        SUB     100
+        LD      L, A
+        LD      A, H
+        SBC     A, 0
+        LD      H, A
+        INC     B
+        JR      PUT3_H
+PUT3_HW:
+        LD      A, B
+        ADD     A, '0'
+        LD      (DE), A
+        INC     DE
+        LD      B, 0
+PUT3_T:
+        LD      A, L
+        CP      10
+        JR      C, PUT3_TW
+        SUB     10
+        LD      L, A
+        INC     B
+        JR      PUT3_T
+PUT3_TW:
+        LD      A, B
+        ADD     A, '0'
+        LD      (DE), A
+        INC     DE
+        LD      A, L
+        ADD     A, '0'
+        LD      (DE), A
+        RET
+
+; PGTICK - a dot on the console, then Escape. Z set if Escape was pressed.
+PGTICK:
+        LD      DE, MSG_DOT
+        CALL    PRSTR
+        CALL    CHKESC
+        RET
+
+FINISH:
+
+        CALL    FPU_LOCK_PUT
+
+; ============================ the figures ===================================
+        LD      A, (WASCAN)
+        OR      A
+        JR      Z, NOTE_DONE
+        LD      DE, MSG_CAN
+        CALL    PRSTR
+        LD      HL, (ROWNO)
+        CALL    PRDEC16
+        LD      DE, MSG_ROWS
+        CALL    PRSTR
+NOTE_DONE:
+        LD      DE, MSG_ITERS
+        CALL    PRSTR
+        LD      HL, ITERS
+        CALL    PRDEC32
+        LD      DE, MSG_TICKS
+        CALL    PRSTR
+        LD      HL, TICKS
+        CALL    PRSECS
+        LD      DE, MSG_MS
+        CALL    PRSTR
+
+IFDEF SIM
+        JP      DONE
+ELSE
+        LD      DE, MSG_WAIT
+        CALL    PRSTR
+        CALL    WAITKEY
+ENDIF
+
+RESTORE:
+        LD      HL, XR_PB_GFX_CTRL      ; blank B before moving its pointers
+        LD      DE, GFX_BLANK
+        CALL    XO_XR_WR
+        LD      HL, XR_PB_DISP_ADDR
+        LD      DE, (SV_PBDISP)
+        CALL    XO_XR_WR
+        LD      HL, XR_PB_LINE_LEN
+        LD      DE, (SV_PBLLEN)
+        CALL    XO_XR_WR
+        LD      HL, XR_PB_TILE_CTRL
+        LD      DE, (SV_PBTILE)
+        CALL    XO_XR_WR
+        LD      HL, XR_COLOR_A_ADDR     ; the colours the console expects
+        LD      IX, PAL_DEF
+        LD      BC, 256
+        CALL    XO_XR_BLOCK
+        LD      HL, XR_PB_GFX_CTRL      ; only now let B draw again
+        LD      DE, (SV_PBGFX)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_TILE_CTRL
+        LD      DE, (SV_TILE)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_DISP_ADDR
+        LD      DE, (SV_DISP)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_LINE_LEN
+        LD      DE, (SV_LLEN)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_GFX_CTRL
+        LD      DE, (SV_GFX)
+        CALL    XO_XR_WR
+DONE:
+        LD      SP, (SAVESP)
+        RET
+
+ERR_NOROOM:
+        LD      DE, MSG_NOROOM
+        CALL    PRSTR
+        LD      SP, (SAVESP)
+        RET
+
+ERR_NOFPU:
+        LD      DE, MSG_NOFPU
+        JP      PRSTR
+ERR_NOVID:
+        LD      DE, MSG_NOVID
+        JP      PRSTR
+ERR_VID:
+        LD      (FERR), A
+        CALL    FPU_LOCK_PUT
+        CALL    RESTORE
+        LD      DE, MSG_VERR
+        CALL    PRSTR
+        LD      A, (FERR)
+        CALL    PRHEX8
+        LD      DE, MSG_NL
+        CALL    PRSTR
+        LD      SP, (SAVESP)
+        RET
+ERR_FPU:
+        LD      (FERR), A
+        CALL    FPU_LOCK_PUT
+        CALL    RESTORE
+        LD      DE, MSG_FERR
+        CALL    PRSTR
+        LD      A, (FERR)
+        CALL    PRHEX8
+        LD      DE, MSG_STAGE
+        CALL    PRSTR
+        LD      A, (STAGE)
+        CALL    PRHEX8
+        LD      DE, MSG_NL
+        CALL    PRSTR
+        LD      SP, (SAVESP)
+        RET
+
+; TICKADD - add the time since the last call into the 32-bit TICKS.
+;
+; The card's timer is 16 bits of 0.1 ms, so it goes round every 6.5536
+; seconds. Differences are what is accumulated, never readings, so a wrap
+; between two calls costs nothing as long as only one wrap can have happened:
+; the caller has to come back inside 6.5 seconds. Here that means every 32
+; pixels, which is well under the timer's wrap.
+;
+; The shallow version timed a whole row at once, which was right when a row
+; took a second and a quarter. At this depth a row is about thirty seconds,
+; and the first deep run on the board duly reported four rows in 0.4 seconds.
+TICKADD:
+        PUSH    AF
+        PUSH    BC
+        PUSH    DE
+        PUSH    HL
+        CALL    RDTIME
+        LD      DE, (T_PREV)
+        LD      (T_PREV), HL
+        OR      A
+        SBC     HL, DE                  ; the gap, wrap and all
+        EX      DE, HL
+        LD      HL, (TICKS + 0)
+        ADD     HL, DE
+        LD      (TICKS + 0), HL
+        JR      NC, TA_NC
+        LD      HL, (TICKS + 2)
+        INC     HL
+        LD      (TICKS + 2), HL
+TA_NC:
+        POP     HL
+        POP     DE
+        POP     BC
+        POP     AF
+        RET
+
+; TICKZERO - start the clock. TICKS stays where it is; this only takes the
+; first reading, so the first TICKADD does not count the time before it.
+TICKZERO:
+        CALL    RDTIME
+        LD      (T_PREV), HL
+        RET
+
+; HL = XM_TIMER on the Xosera card, 0.1 ms a count. Reading the high byte
+; latches the low, so the pair cannot tear.
+RDTIME:
+        LD      A, XM_TIMER
+        CALL    XO_REG_RD
+        EX      DE, HL
+        RET
+
+; ============================================================================
+; CHKESC - has Escape been pressed? Z set if it has, NZ if not.
+;
+; BDOS function 6 with E = $FF reads the console without waiting and without
+; the Ctrl-C handling that functions 1, 2 and 9 carry. That matters twice
+; over: those abort the program on a stray Ctrl-C, which silently killed two
+; runs of the attractor demo partway, and they are no use for a cancel key
+; anyway because they block. Function 6 returns 0 when nothing was typed.
+; ============================================================================
+; WAITKEY - wait for any key without the Ctrl-C handling of function 1.
+;
+; This sits immediately before the screen is put back, so a Ctrl-C here used
+; to warm-boot and leave the display stranded in bitmap mode: the machine
+; looks broken and the console is still there underneath, invisible. Function
+; 6 with E = $FF returns 0 when nothing has been typed, so spinning on it
+; waits without ever handing CP/M a reason to end the program.
+WAITKEY:
+        LD      E, 0FFh
+        LD      C, 6
+        CALL    BDOS
+        OR      A
+        JR      Z, WAITKEY
+        RET
+
+CHKESC:
+        PUSH    HL
+        PUSH    DE
+        PUSH    BC
+        LD      E, 0FFh
+        LD      C, 6
+        CALL    BDOS
+        CP      01Bh                    ; Escape
+        POP     BC
+        POP     DE
+        POP     HL
+        RET
+
+; Print a $-terminated string a character at a time through function 6,
+; which does no keyboard polling. See CHKESC.
+PRSTR:
+        LD      A, (DE)
+        CP      '$'
+        RET     Z
+        PUSH    DE
+        LD      E, A
+        LD      C, 6
+        CALL    BDOS
+        POP     DE
+        INC     DE
+        JR      PRSTR
+
+; HL in decimal, for the row count on a cancelled run.
+PRDEC16:
+        LD      (NUM + 0), HL
+        LD      HL, 0
+        LD      (NUM + 2), HL
+        LD      HL, NUM
+        JP      PRDEC32
+
+; Print the 32-bit value at HL in decimal, by repeated division by ten.
+PRDEC32:
+        LD      DE, NUM
+        LD      BC, 4
+        LDIR
+        LD      IX, DIGITS
+        LD      C, 0
+PD_LOOP:
+        CALL    DIV10_32
+        ADD     A, '0'
+        LD      (IX + 0), A
+        INC     IX
+        INC     C
+        LD      HL, (NUM + 0)
+        LD      DE, (NUM + 2)
+        LD      A, H
+        OR      L
+        OR      D
+        OR      E
+        JR      NZ, PD_LOOP
+PD_OUT:
+        DEC     IX
+        LD      A, (IX + 0)
+        PUSH    BC
+        LD      E, A
+        LD      C, 6
+        CALL    BDOS
+        POP     BC
+        DEC     C
+        JR      NZ, PD_OUT
+        RET
+
+; (NUM..NUM+3) /= 10, remainder in A. Shifts the dividend left through A and
+; subtracts, building the quotient into the bits the shift frees up.
+; PRSECS - print the 32-bit count at HL as seconds, to one decimal place.
+;
+; The card's timer counts tenths of a millisecond. That is the unit it counts
+; in, not one anyone reads: ten thousand of them make a second. So this drops
+; three digits and prints what is left with a point before the last one.
+PRSECS:
+        LD      DE, NUM
+        LD      BC, 4
+        LDIR
+        CALL    DIV10_32                ; tenths of a ms to ms
+        CALL    DIV10_32                ; to hundredths of a second
+        CALL    DIV10_32                ; to tenths of a second
+        LD      IX, DIGITS
+        LD      C, 0
+PS_LOOP:
+        CALL    DIV10_32                ; C survives this; only B is used
+        ADD     A, '0'
+        LD      (IX + 0), A
+        INC     IX
+        INC     C
+        LD      A, C
+        CP      1
+        JR      NZ, PS_MORE
+        LD      A, '.'                  ; the point goes straight after the
+        LD      (IX + 0), A             ; tenths, which came out first
+        INC     IX
+        INC     C
+PS_MORE:
+        LD      HL, (NUM + 0)
+        LD      DE, (NUM + 2)
+        LD      A, H
+        OR      L
+        OR      D
+        OR      E
+        JR      NZ, PS_LOOP
+        LD      A, C                    ; under a second: still print the 0,
+        CP      2                       ; so a short run reads 0.4 and not .4
+        JR      NZ, PS_OUT
+        LD      A, '0'
+        LD      (IX + 0), A
+        INC     IX
+        INC     C
+PS_OUT:
+        DEC     IX                      ; built least significant first, so
+        LD      A, (IX + 0)             ; it prints back to front
+        PUSH    BC
+        LD      E, A
+        LD      C, 2
+        CALL    BDOS
+        POP     BC
+        DEC     C
+        JR      NZ, PS_OUT
+        RET
+
+DIV10_32:
+        XOR     A
+        LD      B, 32
+DV_LOOP:
+        PUSH    BC
+        OR      A
+        LD      HL, NUM
+        RL      (HL)
+        INC     HL
+        RL      (HL)
+        INC     HL
+        RL      (HL)
+        INC     HL
+        RL      (HL)
+        RLA
+        CP      10
+        JR      C, DV_NEXT
+        SUB     10
+        LD      HL, NUM
+        SET     0, (HL)
+DV_NEXT:
+        POP     BC
+        DJNZ    DV_LOOP
+        RET
+
+PRHEX8:
+        PUSH    AF
+        RRCA
+        RRCA
+        RRCA
+        RRCA
+        CALL    PRNIB
+        POP     AF
+PRNIB:
+        AND     00Fh
+        ADD     A, 090h
+        DAA
+        ADC     A, 040h
+        DAA
+        LD      E, A
+        LD      C, 6
+        JP      BDOS
+
+        INCLUDE "mc68882_f32.asm"
+        INCLUDE "xosera.z80"
+        INCLUDE "xopal_default.inc"
+
+; --- the command word runs -------------------------------------------------
+; Most significant byte first, as FPU_SEQ_RR reads them.
+; Per pass: cells between computed cells, screen pixels a cell covers, and
+; the spacing the pass before used, which is what tells this one what to skip.
+PASSTAB: DEFB   4, 8, 0
+         DEFB   2, 4, 4
+         DEFB   1, 2, 2
+MSG_HDR:  DEFB  13,10,"Mandelbrot deep zoom on the MC68882, double precision.",13,10,"320x240, up to $"
+MSG_HDR2: DEFB  " iterations a pixel, drawn coarse first.",13,10,"Escape stops it, and what is on screen is a whole picture.",13,10,"$"
+MSG_DOT:  DEFB  ".$"
+MSG_PROG:  DEFB   "pass "
+PRG_PASS:  DEFB   "1"
+           DEFB   " of 4   row "
+PRG_AT:    DEFB   "000"
+           DEFB   " of "
+PRG_TOT:   DEFB   "000   ", 0
+SPINCH:    DEFB   '-', 05Ch, '|', '/'
+SPINIX:    DEFB   0
+SPINBUF:   DEFB   0, 0
+MSG_NOROOM: DEFB 13,10,"Not enough free memory for the working grid.",13,10,"$"
+MSG_PASS: DEFB  13,10,"that pass is done, sharpening:",13,10,"$"
+MSG_NL:   DEFB  13,10,"$"
+MSG_ITERS: DEFB 13,10,"iterations: $"
+MSG_TICKS: DEFB 13,10,"time:       $"
+MSG_MS:   DEFB  " seconds",13,10,"$"
+MSG_CAN:  DEFB  13,10,"Stopped with Escape after $"
+MSG_ROWS: DEFB  " rows.","$"
+MSG_WAIT: DEFB  13,10,"Press a key to put the console back.",13,10,"$"
+MSG_NOFPU: DEFB 13,10,"No FPU answered. Is the card in?",13,10,"$"
+MSG_NOVID: DEFB 13,10,"No Xosera answered at base $$A0.",13,10,"$"
+MSG_FERR: DEFB  13,10,"FPU error $$"
+MSG_VERR: DEFB  13,10,"Video error $$"
+MSG_STAGE: DEFB " at stage $$"
+
+SAVESP:  DEFW   0
+CIPTR:   DEFW   0
+BUFPTR:  DEFW   0
+ROWNO:   DEFW   0
+COLCNT:  DEFW   0
+T_PREV:  DEFW   0
+SV_GFX:  DEFW   0
+SV_TILE: DEFW   0
+SV_DISP: DEFW   0
+SV_LLEN: DEFW   0
+SV_PBGFX: DEFW  0
+SV_PBTILE: DEFW 0
+SV_PBDISP: DEFW 0
+SV_PBLLEN: DEFW 0
+WASCAN:  DEFB   0
+PASSNO:  DEFB   0
+GSTEP:   DEFB   0
+GBLK:    DEFB   0
+GSKIP:   DEFB   0
+GX:      DEFB   0
+GY:      DEFB   0
+GPTR:    DEFW   0
+CRPTR:   DEFW   0
+PRG_ROW: DEFW   0
+SCRROW:  DEFW   0
+BLKN:    DEFB   0
+FERR:    DEFB   0
+STAGE:   DEFB   0
+TICKS:   DEFB   0, 0, 0, 0
+NUM:     DEFB   0, 0, 0, 0
+DIGITS:  DEFS   12
+ROWBUF:  DEFS   GCOLS
+
+; The coarse passes' 160x120 grid, one byte a cell. It sits past the end of
+; everything else and is never initialised, so it adds nothing to the file:
+; 19,200 bytes of empty space would otherwise be sent down the wire every
+; time the program is loaded. CP/M leaves memory from here up to the system
+; free, and the grid needs 19,200 of it.
+GRID:    EQU    $

@@ -1,0 +1,1642 @@
+; ============================================================================
+; xosera.z80 - Z80 register access layer for the XOSERA_RCBUS card
+;
+; Xosera holds sixteen 16-bit main registers ("XM" registers) and reaches a
+; much larger set of extended registers and memories ("XR") through two of
+; them. The card sits in 32 bytes of Z80 I/O space. On the RCBus carrier
+; board address line A0 drives the card's byte select and A1 to A4 its
+; register number, so each 16-bit register is a pair of ports:
+;
+;       register n high byte   base + 2n
+;       register n low byte    base + 2n + 1
+;
+; The even port is the HIGH byte. Xosera follows the 68000 convention of
+; the high byte at the even address, and the carrier board does nothing to
+; change it. Writing the ODD (low) byte is what commits the access: for
+; XM_DATA that is when the VRAM write actually happens, with the even byte
+; taken from a latch inside the card. So a 16-bit write is always high byte
+; then low byte, in that order, and a half-written register leaves the card
+; holding a latched high byte that the next low-byte write will use.
+;
+; That last point is why every 16-bit access here runs with interrupts off.
+; An interrupt handler that touched Xosera between the two bytes would
+; commit its own high byte with this code's low byte, and the corruption
+; would be silent.
+;
+; Verified on 2026-12-23 against the Xosera sources rather than inferred:
+;   rtl/reg_interface.sv       the even byte lands in reg_wr_addr[15:8] and
+;                              reg_data_even; the odd byte raises regs_wr_o
+;   rtl/bus_interface.sv       bus_bytesel_i: 0 = even byte, 1 = odd byte
+;   REFERENCE.md               "68000 big-endian convention of high byte at
+;                              even addresses"
+;   XOSERA_RCBUS.kicad_sch     A0 to BUS_BYTESEL, A1-A4 to BUS_REG_NUM0-3
+; Recorded in docs/known-issues.md as X1, closed.
+;
+; The base port is set at run time by XO_SET_BASE, which writes the port
+; byte into each IN and OUT instruction below. Nothing is paid for that at
+; run time, which matters because the inner loops here are the frame rate.
+; The cost is that the module must live in RAM and that XO_IO_TAB needs a
+; row for every port access: see the warning above the table.
+; ============================================================================
+
+; --- the card's own numbering -----------------------------------------------
+; Register numbers, as the Xosera documentation names them. Multiply by two
+; for the high byte's offset from the base.
+XM_SYS_CTRL     EQU     000h            ; status, pixel setup, VRAM nibble mask
+XM_INT_CTRL     EQU     001h            ; interrupt mask and status
+XM_TIMER        EQU     002h            ; read 0.1 ms timer, write interval timer
+XM_RD_XADDR     EQU     003h            ; XR address for reads through XM_XDATA
+XM_WR_XADDR     EQU     004h            ; XR address for writes through XM_XDATA
+XM_XDATA        EQU     005h            ; the XR data window, auto-incrementing
+XM_RD_INCR      EQU     006h            ; added to XM_RD_ADDR after each read
+XM_RD_ADDR      EQU     007h            ; VRAM read address
+XM_WR_INCR      EQU     008h            ; added to XM_WR_ADDR after each write
+XM_WR_ADDR      EQU     009h            ; VRAM write address
+XM_DATA         EQU     00Ah            ; the VRAM data window
+XM_DATA_2       EQU     00Bh            ; a second one, identical
+XM_PIXEL_X      EQU     00Ch            ; X coordinate, sets WR_ADDR and mask
+XM_PIXEL_Y      EQU     00Dh            ; Y coordinate, sets WR_ADDR and mask
+XM_UART         EQU     00Eh            ; the UPduino's USB serial, if fitted
+XM_FEATURE      EQU     00Fh            ; feature bits
+
+; Status bits, read from the HIGH byte of XM_SYS_CTRL.
+SYS_MEM_WAIT    EQU     080h            ; a memory access is still in progress
+SYS_BLIT_FULL   EQU     040h            ; blitter queue full, do not write it
+SYS_BLIT_BUSY   EQU     020h            ; blitter still working
+SYS_HBLANK      EQU     008h            ; in horizontal blank
+SYS_VBLANK      EQU     004h            ; in vertical blank
+
+; XR addresses used often enough to name here. The rest are in xosera.h.
+XR_VID_CTRL     EQU     00000h          ; border colour and display control
+XR_COPP_CTRL    EQU     00001h          ; copper enable
+XR_VID_LEFT     EQU     00004h          ; left edge of the display window
+XR_VID_RIGHT    EQU     00005h          ; right edge, plus one
+XR_PA_GFX_CTRL  EQU     00010h          ; playfield A: colourbase, mode, scale
+XR_PA_TILE_CTRL EQU     00011h
+XR_PA_DISP_ADDR EQU     00012h          ; playfield A: VRAM start
+XR_PA_LINE_LEN  EQU     00013h          ; playfield A: words per line
+XR_PB_GFX_CTRL  EQU     00018h          ; playfield B, the overlay
+XR_PB_TILE_CTRL EQU     00019h
+XR_PB_DISP_ADDR EQU     0001Ah
+XR_PB_LINE_LEN  EQU     0001Bh
+XR_PA_HV_FSCALE EQU     00014h          ; playfield A: fractional scaling
+XR_PA_H_SCROLL  EQU     00015h
+XR_PA_V_SCROLL  EQU     00016h
+XR_PA_LINE_ADDR EQU     00017h
+XR_PB_HV_FSCALE EQU     0001Ch
+XR_PB_H_SCROLL  EQU     0001Dh
+XR_PB_V_SCROLL  EQU     0001Eh
+XR_PB_LINE_ADDR EQU     0001Fh
+XR_TILE_ADDR    EQU     04000h          ; 0x4000-0x53FF tile and tilemap memory
+XR_COLOR_A_ADDR EQU     08000h          ; 0x8000-0x80FF palette A, 256 words
+XR_COLOR_B_ADDR EQU     08100h          ; 0x8100-0x81FF palette B
+XR_COPPER_ADDR  EQU     0C000h          ; 0xC000-0xC5FF copper program
+
+; --- GFX_CTRL fields -------------------------------------------------------
+; From the card's own xosera_m68k_defs.h, not inferred. Repeat counts make one
+; buffer pixel cover several screen pixels, which is how a 320x240 buffer
+; fills a 640x480 display.
+GFX_V_REPEAT_2X EQU     00001h          ; bits 0-1
+GFX_H_REPEAT_2X EQU     00004h          ; bits 2-3
+GFX_BPP_4       EQU     00010h          ; bits 4-5: 0 is 1bpp, 1 is 4, 2 is 8
+GFX_BPP_8       EQU     00020h
+GFX_BITMAP      EQU     00040h          ; bit 6 clear would be tiled
+GFX_BLANK       EQU     00080h          ; bit 7
+FEATURE_MONRES  EQU     00Fh            ; XM_FEATURE bits 0-3: 0 is 640x480
+
+; 1-BPP tile mode word, read off rtl/xosera_pkg.sv rather than inferred:
+;   bits 0-7   glyph index, 256 of them
+;   bits 8-11  foreground colour, palette B entries 0-15
+;   bits 12-15 background colour
+; PB_TILE_CTRL for the 8x16 ST font the card already holds at tile memory 0:
+; tilebase 0, tiles in tile memory, tilemap in VRAM, 16 lines a tile.
+XO_TILE_8X16    EQU     0000Fh
+; Where XO_TEXT_ON puts its tilemap unless told otherwise. Above both an 8bpp
+; single buffer and a 4bpp pair, each of which ends at word 38,400.
+XO_TEXT_VRAM    EQU     0EA60h          ; word 60,000
+
+; Where a demo's picture starts in the card's memory.
+;
+; NOT word 0. The console's text map lives there: RomWBW's Xosera driver
+; blanks playfield A and keeps the whole of the card's memory free for it,
+; 80 words a row. A picture drawn from word 0 writes over the text, and
+; putting the display registers back afterwards does not bring it back,
+; because what is gone is the memory and not the settings. The console then
+; returns reading picture as characters: character code from one pixel,
+; colour from the next, which on screen is a field of evenly spaced bars.
+;
+; 4,800 clears the text map in both of the driver's builds, 80x30 and 80x60.
+; A full-size picture is 50,880 words, so it runs to 55,679 and stays clear
+; of the overlay at 60,000 and of the 8x8 font the driver keeps in the top
+; 1K. Confirmed against Source/HBIOS/xosera.asm and by reading the card.
+XO_DRAW_BASE    EQU     4800
+
+; Modes XO_MODE_SET understands.
+XO_MODE_8BPP    EQU     000h            ; one buffer, 256 colours
+XO_MODE_4BPP2   EQU     001h            ; two buffers to flip between, 16 colours
+
+; --- this module's own settings ---------------------------------------------
+; J4 selects one of eight 32-byte blocks. $A0 is the jumper default and the
+; one on the author's machine. One home for this fact: docs/io-map.md.
+XO_BASE         EQU     0A0h            ; the default only; XO_SET_BASE moves it
+
+; Error codes, returned in A with carry set.
+XO_ERR_BASE     EQU     001h            ; the base is not on a 32-byte boundary
+XO_ERR_ABSENT   EQU     002h            ; no card answered the read-back test
+XO_ERR_STUCK    EQU     003h            ; the card answered, but bits are stuck
+XO_ERR_MODE     EQU     004h            ; XO_MODE_SET was given no such mode
+XO_ERR_NOBLIT   EQU     005h            ; the card reports no blitter
+
+; XM_FEATURE bits, from rtl/xosera_pkg.sv feature_bit_t.
+XO_FEAT_BLIT    EQU     020h            ; bit 5 of the low byte
+
+; The blit registers, XR $40 to $4B, from rtl/xosera_pkg.sv.
+XR_BLIT_CTRL    EQU     00040h          ; transparency value and enables
+XR_BLIT_ANDC    EQU     00041h          ; AND-complement constant
+XR_BLIT_XOR     EQU     00042h          ; XOR constant
+XR_BLIT_MOD_S   EQU     00043h          ; added to the source after each line
+XR_BLIT_SRC_S   EQU     00044h          ; source address, or the constant
+XR_BLIT_MOD_D   EQU     00045h          ; added to the destination each line
+XR_BLIT_DST_D   EQU     00046h          ; destination address
+XR_BLIT_SHIFT   EQU     00047h          ; first and last nibble masks, shift
+XR_BLIT_LINES   EQU     00048h          ; lines minus 1
+XR_BLIT_WORDS   EQU     00049h          ; words a line minus 1; STARTS the blit
+
+XO_BLIT_SCONST  EQU     00001h          ; CTRL bit 0: source is the constant
+XO_BLIT_ALLNIB  EQU     0FF00h          ; SHIFT: every nibble of the first and
+                                        ; last word writable, no shift
+; Two different questions, and mixing them up costs you the far end of
+; every blit. FULL means "the queue will take another operation", which
+; clears as soon as the blitter picks the operation up. BUSY means "the
+; blitter has finished", which clears when the last word is written. Wait
+; on FULL to queue more work; wait on both before reading the result.
+SYS_BLIT_IDLE   EQU     SYS_BLIT_FULL | SYS_BLIT_BUSY
+
+; ============================================================================
+; Jump table. Callers reach everything through this, so the module can be
+; reassembled or relocated without them changing. ADD ONLY AT THE END: an
+; entry inserted anywhere else moves every later one.
+; ============================================================================
+XO_JT_SETBASE:  JP      XO_SET_BASE     ; 1
+XO_JT_INIT:     JP      XO_INIT         ; 2
+XO_JT_REGWR:    JP      XO_REG_WR       ; 3
+XO_JT_REGRD:    JP      XO_REG_RD       ; 4
+XO_JT_XRWR:     JP      XO_XR_WR        ; 5
+XO_JT_XRRD:     JP      XO_XR_RD        ; 6
+XO_JT_XRBLK:    JP      XO_XR_BLOCK     ; 7
+XO_JT_SETW:     JP      XO_VRAM_SETW    ; 8
+XO_JT_SETR:     JP      XO_VRAM_SETR    ; 9
+XO_JT_WR:       JP      XO_VRAM_WR      ; 10
+XO_JT_RD:       JP      XO_VRAM_RD      ; 11
+XO_JT_FILL:     JP      XO_VRAM_FILL    ; 12
+XO_JT_BLOCK:    JP      XO_VRAM_BLOCK   ; 13
+XO_JT_TIMER:    JP      XO_TIMER        ; 14
+XO_JT_VBLANK:   JP      XO_WAIT_VBLANK  ; 15
+XO_JT_STATUS:   JP      XO_STATUS       ; 16
+XO_JT_MODESET:  JP      XO_MODE_SET     ; 17
+XO_JT_MODESHOW: JP      XO_MODE_SHOW    ; 18
+XO_JT_DRAWTO:   JP      XO_DRAW_TO      ; 19
+XO_JT_FLIP:     JP      XO_FLIP         ; 20
+XO_JT_ROWAT:    JP      XO_ROW_AT       ; 21
+XO_JT_ROWBLIT:  JP      XO_ROW_BLIT     ; 22
+XO_JT_PALA:     JP      XO_PAL_A        ; 23
+XO_JT_PALB:     JP      XO_PAL_B        ; 24
+XO_JT_CLEAR:    JP      XO_CLEAR        ; 25
+XO_JT_TEXTON:   JP      XO_TEXT_ON      ; 26
+XO_JT_TEXTOFF:  JP      XO_TEXT_OFF     ; 27
+XO_JT_TEXTAT:   JP      XO_TEXT_AT      ; 28
+XO_JT_TEXTSTR:  JP      XO_TEXT_STR     ; 29
+XO_JT_TEXTCOL:  JP      XO_TEXT_COLOUR  ; 30
+XO_JT_TEXTCLS:  JP      XO_TEXT_CLS     ; 31
+XO_JT_HASBLIT:  JP      XO_HAS_BLIT     ; 32
+XO_JT_PIXON:    JP      XO_PIXEL_ON     ; 33
+XO_JT_PIXEL:    JP      XO_PIXEL        ; 34
+XO_JT_BLITWAIT: JP      XO_BLIT_WAIT    ; 35
+XO_JT_BLITFILL: JP      XO_BLIT_FILL    ; 36
+XO_JT_BLITRDY:  JP      XO_BLIT_READY   ; 37
+XO_JT_SPAN:     JP      XO_SPAN         ; 38
+XO_JT_SPANSET:  JP      XO_SPAN_SETUP   ; 39
+XO_JT_SPANCOL:  JP      XO_SPAN_COLOUR  ; 40
+XO_JT_SPAND:    JP      XO_SPAN_D       ; 41
+XO_JT_ROWADDR:  JP      XO_ROW_ADDR     ; 42
+
+; ============================================================================
+; XO_ENTER_CRIT / XO_EXIT_CRIT
+; A 16-bit register access is two OUTs and must not be split. These keep
+; interrupts off across one and put them back only if they were on.
+; Entry:  nothing. Exit: A = 1 if interrupts were on, 0 if they were off.
+; XO_EXIT_CRIT takes that back in A and also clears carry.
+; ============================================================================
+XO_ENTER_CRIT:
+        LD      A, I                    ; P/V := IFF2
+        DI
+        LD      A, 0                    ; LD does not disturb P/V
+        RET     PO                      ; P/V = 0: interrupts were already off
+        INC     A
+        RET
+
+XO_EXIT_CRIT:
+        OR      A                       ; also clears carry
+        RET     Z
+        EI
+        RET
+
+; ============================================================================
+; XO_SET_BASE - move the library to another base port.
+; Entry: A = the base, which must be a multiple of 32 ($00, $20 ... $E0).
+; Exit:  CY=0 and A=0, or CY=1 with an error code.
+; Writes the port byte into every IN and OUT below. Call it before XO_INIT.
+; ============================================================================
+XO_SET_BASE:
+        LD      E, A
+        AND     01Fh                    ; 32 ports, so the low five bits are
+        JR      NZ, XO_SB_BAD           ; the offset within the window
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+        CALL    XO_SET_BASE_I
+        POP     AF
+        JP      XO_EXIT_CRIT
+XO_SB_BAD:
+        LD      A, XO_ERR_BASE
+        SCF
+        RET
+
+XO_SET_BASE_I:
+        LD      HL, XO_IO_TAB
+        LD      D, XO_IO_COUNT
+XO_SB_LOOP:
+        LD      C, (HL)                 ; where the port byte lives
+        INC     HL
+        LD      B, (HL)
+        INC     HL
+        LD      A, (HL)                 ; its offset within the window
+        INC     HL
+        ADD     A, E
+        LD      (BC), A
+        DEC     D
+        JR      NZ, XO_SB_LOOP
+        LD      A, E
+        LD      (XO_BASE_NOW), A
+        OR      A                       ; clear carry
+        RET
+
+; ============================================================================
+; XO_INIT - prove a card is really there, then leave it in a known state.
+; Exit: CY=0 and A=0, or CY=1 with an error code.
+;
+; XM_WR_ADDR is the right register to test with: it is plain read/write and
+; writing it causes no VRAM access at all, so the test disturbs nothing. Two
+; patterns catch both a floating bus, which reads back whatever was last on
+; it, and a bit stuck high or low.
+; ============================================================================
+XO_INIT:
+        LD      DE, 0A55Ah
+        CALL    XO_WRADDR_PUT
+        CALL    XO_WRADDR_GET
+        LD      A, D
+        CP      0A5h
+        JR      NZ, XO_IN_ABSENT
+        LD      A, E
+        CP      05Ah
+        JR      NZ, XO_IN_ABSENT
+
+        LD      DE, 05AA5h              ; the complement, for stuck bits
+        CALL    XO_WRADDR_PUT
+        CALL    XO_WRADDR_GET
+        LD      A, D
+        CP      05Ah
+        JR      NZ, XO_IN_STUCK
+        LD      A, E
+        CP      0A5h
+        JR      NZ, XO_IN_STUCK
+
+        LD      DE, 00000h              ; leave the addresses at the start of
+        CALL    XO_WRADDR_PUT           ; VRAM and the increments at one word
+        LD      A, XM_RD_ADDR
+        LD      DE, 00000h
+        CALL    XO_REG_WR
+        LD      A, XM_WR_INCR
+        LD      DE, 00001h
+        CALL    XO_REG_WR
+        LD      A, XM_RD_INCR
+        LD      DE, 00001h
+        CALL    XO_REG_WR
+        XOR     A                       ; CY=0, A=0
+        RET
+
+XO_IN_ABSENT:
+        LD      A, XO_ERR_ABSENT
+        SCF
+        RET
+XO_IN_STUCK:
+        LD      A, XO_ERR_STUCK
+        SCF
+        RET
+
+; ============================================================================
+; XO_REG_WR - write DE to XM register A.  XO_REG_RD - read it back into DE.
+; Entry: A = register number 0-15, DE = the value for a write.
+; Exit:  CY=0; DE holds the value for a read. A is not preserved.
+;
+; The register number is only known at run time here, so the port goes in C
+; and the access is IN r,(C) / OUT (C),r. That costs one extra T-state an
+; access over the patched form used everywhere else, and saves having a
+; patched pair for all sixteen registers.
+; ============================================================================
+XO_REG_WR:
+        ADD     A, A                    ; register n high byte is at 2n
+        LD      C, A
+        LD      A, (XO_BASE_NOW)
+        ADD     A, C
+        LD      C, A
+        CALL    XO_ENTER_CRIT
+        OUT     (C), D                  ; high byte: latched inside the card
+        INC     C
+        OUT     (C), E                  ; low byte: this is what commits it
+        JP      XO_EXIT_CRIT
+
+XO_REG_RD:
+        ADD     A, A
+        LD      C, A
+        LD      A, (XO_BASE_NOW)
+        ADD     A, C
+        LD      C, A
+        CALL    XO_ENTER_CRIT
+        IN      D, (C)
+        INC     C
+        IN      E, (C)
+        JP      XO_EXIT_CRIT
+
+; ============================================================================
+; XO_XR_WR - write DE to the extended register or memory word at HL.
+; XO_XR_RD - read the word at HL into DE.
+; Entry: HL = XR address, DE = the value for a write.
+; Exit:  CY=0. A is not preserved.
+;
+; An XR access is two register accesses: the address into XM_WR_XADDR or
+; XM_RD_XADDR, then the data through XM_XDATA. Both halves are inside one
+; critical section, because an interrupt between them would leave the
+; handler's XR address in place when this code wrote its data.
+; ============================================================================
+XO_XR_WR:
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+                LD      A, H
+IOP_WRXADDR_H:  OUT     (XO_BASE + 008h), A
+                LD      A, L
+IOP_WRXADDR_L:  OUT     (XO_BASE + 009h), A
+                LD      A, D
+IOP_XDATA_H:    OUT     (XO_BASE + 00Ah), A
+                LD      A, E
+IOP_XDATA_L:    OUT     (XO_BASE + 00Bh), A
+        POP     AF
+        JP      XO_EXIT_CRIT
+
+XO_XR_RD:
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+                LD      A, H
+IOP_RDXADDR_H:  OUT     (XO_BASE + 006h), A
+                LD      A, L
+IOP_RDXADDR_L:  OUT     (XO_BASE + 007h), A
+IOP_XDATA_RH:   IN      A, (XO_BASE + 00Ah)
+                LD      D, A
+IOP_XDATA_RL:   IN      A, (XO_BASE + 00Bh)
+                LD      E, A
+        POP     AF
+        JP      XO_EXIT_CRIT
+
+; ============================================================================
+; XO_XR_BLOCK - write a run of words to consecutive XR addresses.
+; Entry: HL = the first XR address, IX = source in RAM, BC = word count.
+;        The source is high byte first, the order a palette or copper list
+;        is naturally written in.
+; Exit:  CY=0. BC = 0, IX past the end.
+;
+; XM_XDATA advances the XR address itself, so the address is set once. BC=0
+; on entry writes nothing. Interrupts are off for the whole run: a 256-word
+; palette is about 3 ms at 18.432 MHz, and the alternative is letting a
+; handler move the XR address out from under the loop.
+; ============================================================================
+XO_XR_BLOCK:
+        LD      A, B
+        OR      C
+        RET     Z                       ; nothing to do, carry already clear
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+                LD      A, H
+IOP_WRXADDR_BH: OUT     (XO_BASE + 008h), A
+                LD      A, L
+IOP_WRXADDR_BL: OUT     (XO_BASE + 009h), A
+XO_XB_LOOP:
+                LD      A, (IX+0)
+IOP_XDATA_BH:   OUT     (XO_BASE + 00Ah), A
+                LD      A, (IX+1)
+IOP_XDATA_BL:   OUT     (XO_BASE + 00Bh), A
+                INC     IX
+                INC     IX
+                DEC     BC
+                LD      A, B
+                OR      C
+                JR      NZ, XO_XB_LOOP
+        POP     AF
+        JP      XO_EXIT_CRIT
+
+; ============================================================================
+; XO_VRAM_SETW - point the VRAM write address at HL, step DE words.
+; XO_VRAM_SETR - the same for reading.
+; Entry: HL = VRAM word address, DE = the increment added after each access.
+; Exit:  CY=0. A is not preserved.
+; Neither causes a VRAM access of its own.
+; ============================================================================
+XO_VRAM_SETW:
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+                ; Every nibble writable again. XO_PIXEL has the card set the
+                ; write mask to the one nibble its pixel lands in, and that
+                ; mask is NOT per-pixel state: it stays set, so the next
+                ; ordinary write loses three nibbles out of four. Putting
+                ; this here rather than at the end of XO_PIXEL costs one
+                ; write per address change instead of one per pixel, and
+                ; every ordinary write sequence starts by setting an address.
+                ; Found when the rotating cube drew its frame counter and not
+                ; its title: the tilemap words were going in a nibble at a
+                ; time, which nibble depending on where the last pixel was.
+                LD      A, 00Fh
+IOP_WRMASK_L:   OUT     (XO_BASE + 001h), A
+                LD      A, D
+IOP_WRINCR_H:   OUT     (XO_BASE + 010h), A
+                LD      A, E
+IOP_WRINCR_L:   OUT     (XO_BASE + 011h), A
+                LD      A, H
+IOP_WRADDR_H:   OUT     (XO_BASE + 012h), A
+                LD      A, L
+IOP_WRADDR_L:   OUT     (XO_BASE + 013h), A
+        POP     AF
+        JP      XO_EXIT_CRIT
+
+XO_VRAM_SETR:
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+                LD      A, D
+IOP_RDINCR_H:   OUT     (XO_BASE + 00Ch), A
+                LD      A, E
+IOP_RDINCR_L:   OUT     (XO_BASE + 00Dh), A
+                LD      A, H
+IOP_RDADDR_H:   OUT     (XO_BASE + 00Eh), A
+                LD      A, L
+IOP_RDADDR_L:   OUT     (XO_BASE + 00Fh), A
+        POP     AF
+        JP      XO_EXIT_CRIT
+
+; XO_WRADDR_PUT / XO_WRADDR_GET - XM_WR_ADDR on its own, without touching
+; the increment. XO_INIT's presence test uses them.
+XO_WRADDR_PUT:
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+                LD      A, D
+IOP_WRADDR_PH:  OUT     (XO_BASE + 012h), A
+                LD      A, E
+IOP_WRADDR_PL:  OUT     (XO_BASE + 013h), A
+        POP     AF
+        JP      XO_EXIT_CRIT
+
+XO_WRADDR_GET:
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+IOP_WRADDR_GH:  IN      A, (XO_BASE + 012h)
+                LD      D, A
+IOP_WRADDR_GL:  IN      A, (XO_BASE + 013h)
+                LD      E, A
+        POP     AF
+        JP      XO_EXIT_CRIT
+
+; ============================================================================
+; XO_VRAM_WR - write DE at the current write address, which then advances.
+; XO_VRAM_RD - read a word into DE, advancing the read address.
+; Entry: DE = the value for a write.  Exit: CY=0, DE for a read.
+; ============================================================================
+XO_VRAM_WR:
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+                LD      A, D
+IOP_DATA_H:     OUT     (XO_BASE + 014h), A
+                LD      A, E
+IOP_DATA_L:     OUT     (XO_BASE + 015h), A
+        POP     AF
+        JP      XO_EXIT_CRIT
+
+XO_VRAM_RD:
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+IOP_DATA_RH:    IN      A, (XO_BASE + 014h)
+                LD      D, A
+IOP_DATA_RL:    IN      A, (XO_BASE + 015h)
+                LD      E, A
+        POP     AF
+        JP      XO_EXIT_CRIT
+
+; ============================================================================
+; XO_VRAM_FILL - write the same word BC times from the current address.
+; Entry: BC = word count, DE = the word.  Exit: CY=0, BC = 0.
+; Clearing a 320x240 8bpp screen is 38,400 words through here.
+; ============================================================================
+XO_VRAM_FILL:
+        LD      A, B
+        OR      C
+        RET     Z
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+XO_VF_LOOP:
+                LD      A, D
+IOP_DATA_FH:    OUT     (XO_BASE + 014h), A
+                LD      A, E
+IOP_DATA_FL:    OUT     (XO_BASE + 015h), A
+                DEC     BC
+                LD      A, B
+                OR      C
+                JR      NZ, XO_VF_LOOP
+        POP     AF
+        JP      XO_EXIT_CRIT
+
+; ============================================================================
+; XO_VRAM_BLOCK - stream words from RAM at HL to VRAM from the current
+; write address. This is the scanline path and the one that sets the frame
+; rate, so it is as short as a correct loop can be: two OUTs and a pointer
+; step per word, with no per-word register reload.
+; Entry: HL = source in RAM, high byte first; BC = word count.
+; Exit:  CY=0, BC = 0, HL past the end.
+; ============================================================================
+XO_VRAM_BLOCK:
+        LD      A, B
+        OR      C
+        RET     Z
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+XO_VB_LOOP:
+                LD      A, (HL)
+                INC     HL
+IOP_DATA_BH:    OUT     (XO_BASE + 014h), A
+                LD      A, (HL)
+                INC     HL
+IOP_DATA_BL:    OUT     (XO_BASE + 015h), A
+                DEC     BC
+                LD      A, B
+                OR      C
+                JR      NZ, XO_VB_LOOP
+        POP     AF
+        JP      XO_EXIT_CRIT
+
+; ============================================================================
+; XO_TIMER - read the free-running 0.1 ms timer into HL.
+; Exit: CY=0, HL = the count. It wraps every 6.5536 seconds.
+; ============================================================================
+XO_TIMER:
+        CALL    XO_ENTER_CRIT
+        PUSH    AF
+IOP_TIMER_H:    IN      A, (XO_BASE + 004h)
+                LD      H, A
+IOP_TIMER_L:    IN      A, (XO_BASE + 005h)
+                LD      L, A
+        POP     AF
+        JP      XO_EXIT_CRIT
+
+; ============================================================================
+; XO_STATUS - read the high byte of XM_SYS_CTRL into A.
+; Exit: CY=0, A = the status bits named SYS_* at the top of this file.
+; One byte, so no critical section is needed.
+; ============================================================================
+XO_STATUS:
+IOP_SYSCTRL_R:  IN      A, (XO_BASE + 000h)
+                OR      A               ; clear carry; the bits survive OR A
+                RET
+
+; ============================================================================
+; XO_WAIT_VBLANK - return at the start of the next vertical blank.
+; Exit: CY=0. Waits for VBLANK to go away first, so calling it twice in a
+; row waits for two frames rather than returning at once inside one blank.
+; ============================================================================
+XO_WAIT_VBLANK:
+XO_WV_OUT:
+        CALL    XO_STATUS
+        AND     SYS_VBLANK
+        JR      NZ, XO_WV_OUT           ; still in the last one: wait it out
+XO_WV_IN:
+        CALL    XO_STATUS
+        AND     SYS_VBLANK
+        JR      Z, XO_WV_IN             ; now wait for the next to start
+        OR      A                       ; A is non-zero here, so clear carry
+        XOR     A
+        RET
+
+; ============================================================================
+; The port patch table, read by XO_SET_BASE.
+;
+; MAINTENANCE: every IN and OUT above has a label on it and a row here. The
+; row holds the address of the instruction's port byte, which is the label
+; plus one, and the port's offset from the base. Add an IN or OUT without
+; adding its row and the library still works at the default base and
+; quietly uses the wrong port anywhere else. ../build.sh runs the test
+; program at two different bases, which is what catches that.
+; ============================================================================
+XO_IO_TAB:
+        DEFW    IOP_WRXADDR_H + 1
+        DEFB    008h
+        DEFW    IOP_WRXADDR_L + 1
+        DEFB    009h
+        DEFW    IOP_XDATA_H + 1
+        DEFB    00Ah
+        DEFW    IOP_XDATA_L + 1
+        DEFB    00Bh
+        DEFW    IOP_RDXADDR_H + 1
+        DEFB    006h
+        DEFW    IOP_RDXADDR_L + 1
+        DEFB    007h
+        DEFW    IOP_XDATA_RH + 1
+        DEFB    00Ah
+        DEFW    IOP_XDATA_RL + 1
+        DEFB    00Bh
+        DEFW    IOP_WRXADDR_BH + 1
+        DEFB    008h
+        DEFW    IOP_WRXADDR_BL + 1
+        DEFB    009h
+        DEFW    IOP_XDATA_BH + 1
+        DEFB    00Ah
+        DEFW    IOP_XDATA_BL + 1
+        DEFB    00Bh
+        DEFW    IOP_WRMASK_L + 1
+        DEFB    001h
+        DEFW    IOP_SPRDY + 1
+        DEFB    000h
+        DEFW    IOP_SPXA_H + 1
+        DEFB    008h
+        DEFW    IOP_SPXA_L + 1
+        DEFB    009h
+        DEFW    IOP_SPD1_H + 1
+        DEFB    00Ah
+        DEFW    IOP_SPD1_L + 1
+        DEFB    00Bh
+        DEFW    IOP_SPD2_H + 1
+        DEFB    00Ah
+        DEFW    IOP_SPD2_L + 1
+        DEFB    00Bh
+        DEFW    IOP_SPD3_H + 1
+        DEFB    00Ah
+        DEFW    IOP_SPD3_L + 1
+        DEFB    00Bh
+        DEFW    IOP_SPD4_H + 1
+        DEFB    00Ah
+        DEFW    IOP_SPD4_L + 1
+        DEFB    00Bh
+        DEFW    IOP_WRINCR_H + 1
+        DEFB    010h
+        DEFW    IOP_WRINCR_L + 1
+        DEFB    011h
+        DEFW    IOP_WRADDR_H + 1
+        DEFB    012h
+        DEFW    IOP_WRADDR_L + 1
+        DEFB    013h
+        DEFW    IOP_RDINCR_H + 1
+        DEFB    00Ch
+        DEFW    IOP_RDINCR_L + 1
+        DEFB    00Dh
+        DEFW    IOP_RDADDR_H + 1
+        DEFB    00Eh
+        DEFW    IOP_RDADDR_L + 1
+        DEFB    00Fh
+        DEFW    IOP_WRADDR_PH + 1
+        DEFB    012h
+        DEFW    IOP_WRADDR_PL + 1
+        DEFB    013h
+        DEFW    IOP_WRADDR_GH + 1
+        DEFB    012h
+        DEFW    IOP_WRADDR_GL + 1
+        DEFB    013h
+        DEFW    IOP_DATA_H + 1
+        DEFB    014h
+        DEFW    IOP_DATA_L + 1
+        DEFB    015h
+        DEFW    IOP_DATA_RH + 1
+        DEFB    014h
+        DEFW    IOP_DATA_RL + 1
+        DEFB    015h
+        DEFW    IOP_DATA_FH + 1
+        DEFB    014h
+        DEFW    IOP_DATA_FL + 1
+        DEFB    015h
+        DEFW    IOP_DATA_BH + 1
+        DEFB    014h
+        DEFW    IOP_DATA_BL + 1
+        DEFB    015h
+        DEFW    IOP_TIMER_H + 1
+        DEFB    004h
+        DEFW    IOP_TIMER_L + 1
+        DEFB    005h
+        DEFW    IOP_SYSCTRL_R + 1
+        DEFB    000h
+XO_IO_TAB_END:
+XO_IO_COUNT     EQU     (XO_IO_TAB_END - XO_IO_TAB) / 3
+
+; ============================================================================
+; XO_MODE_SET - put playfield A into a half-resolution bitmap mode.
+;
+; Entry: A = XO_MODE_8BPP or XO_MODE_4BPP2
+; Exit:  CY=0, and the block at XO_MODE_W describes what was set.
+;        CY=1 with A = XO_ERR_MODE for any other value.
+;
+; Both modes run the display at 2x across and 2x down, so one buffer pixel
+; covers four screen pixels and the Z180 has a quarter as many to write. On a
+; 640x480 bitstream that is exactly 320x240.
+;
+; On the 848x480 bitstream it is 424x240, because the card doubles whatever
+; its bitstream generates. This routine ASKS, through XM_FEATURE, rather than
+; assuming, and puts the answer in XO_MODE_W. It leaves the full width
+; visible: a caller that wants exactly 320 across can narrow the window with
+; XR_VID_LEFT and XR_VID_RIGHT afterwards. Cropping a demo that did not ask
+; to be cropped is worse than handing it the extra columns.
+;
+; XO_MODE_4BPP2 puts buffer 0 at VRAM word 0 and buffer 1 immediately after,
+; so XO_FLIP swaps them with no arithmetic. XO_MODE_8BPP has one buffer, and
+; sets buffer 1 to the same address so XO_FLIP stays harmless rather than
+; needing an error path.
+; ============================================================================
+XO_MODE_SET:
+        CP      002h
+        JR      C, XO_MS_OK
+        LD      A, XO_ERR_MODE
+        SCF
+        RET
+XO_MS_OK:
+        LD      (XO_MODE_ID), A
+
+        LD      A, XM_FEATURE           ; which bitstream is this?
+        CALL    XO_REG_RD               ; DE = the feature bits
+        LD      A, E
+        AND     FEATURE_MONRES
+        LD      HL, 320                 ; 0 is 640x480, so 320 across at 2x
+        JR      Z, XO_MS_W
+        LD      HL, 424                 ; anything else is the 848x480 one
+XO_MS_W:
+        LD      (XO_MODE_W), HL
+        LD      DE, 240                 ; 480 lines at 2x, either way
+        LD      (XO_MODE_H), DE
+
+        LD      A, (XO_MODE_ID)
+        OR      A
+        JR      NZ, XO_MS_4BPP
+        SRL     H                       ; 8bpp: two pixels a word
+        RR      L
+        LD      (XO_MODE_LLEN), HL
+        LD      A, 8
+        LD      DE, GFX_BITMAP | GFX_BPP_8 | GFX_H_REPEAT_2X | GFX_V_REPEAT_2X
+        JR      XO_MS_APPLY
+XO_MS_4BPP:
+        SRL     H                       ; 4bpp: four pixels a word
+        RR      L
+        SRL     H
+        RR      L
+        LD      (XO_MODE_LLEN), HL
+        LD      A, 4
+        LD      DE, GFX_BITMAP | GFX_BPP_4 | GFX_H_REPEAT_2X | GFX_V_REPEAT_2X
+XO_MS_APPLY:
+        LD      (XO_MODE_BPP), A
+        LD      (XO_MODE_GFX), DE
+
+        LD      HL, XO_DRAW_BASE        ; clear of the console's text map
+        LD      (XO_MODE_BUF0), HL
+        LD      (XO_MODE_BUF1), HL      ; one buffer unless told otherwise
+        LD      A, (XO_MODE_ID)
+        OR      A
+        JR      Z, XO_MS_REGS
+        LD      HL, (XO_MODE_LLEN)      ; buffer 1 one frame further up
+        LD      DE, (XO_MODE_H)
+        CALL    XO_MUL16
+        LD      DE, XO_DRAW_BASE
+        ADD     HL, DE
+        LD      (XO_MODE_BUF1), HL
+
+XO_MS_REGS:
+        LD      HL, XR_PA_GFX_CTRL
+        LD      DE, (XO_MODE_GFX)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_LINE_LEN
+        LD      DE, (XO_MODE_LLEN)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_DISP_ADDR
+        LD      DE, (XO_MODE_BUF0)
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_HV_FSCALE     ; no fractional scaling on top
+        LD      DE, 0
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_H_SCROLL
+        LD      DE, 0
+        CALL    XO_XR_WR
+        LD      HL, XR_PA_V_SCROLL
+        LD      DE, 0
+        CALL    XO_XR_WR
+        XOR     A                       ; show buffer 0, draw into buffer 0
+        LD      (XO_MODE_SHOWN), A
+        LD      (XO_MODE_DRAW), A
+        RET                             ; XO_XR_WR left CY=0
+
+; ============================================================================
+; XO_MODE_SHOW - point the display at buffer A, 0 or 1.
+; XO_DRAW_TO   - send the row routines at buffer A, 0 or 1.
+; XO_FLIP      - show the buffer just drawn and draw into the other.
+; Entry: A = 0 or 1 for the first two; nothing for XO_FLIP.
+; Exit:  CY=0.
+;
+; Nothing here waits for vertical blank. XO_WAIT_VBLANK is a separate call so
+; a demo can decide for itself whether a torn frame or a dropped one is worse.
+; ============================================================================
+XO_MODE_SHOW:
+        AND     001h
+        LD      (XO_MODE_SHOWN), A
+        LD      DE, (XO_MODE_BUF0)
+        OR      A
+        JR      Z, XO_SH_GO
+        LD      DE, (XO_MODE_BUF1)
+XO_SH_GO:
+        LD      HL, XR_PA_DISP_ADDR
+        JP      XO_XR_WR
+
+XO_DRAW_TO:
+        AND     001h
+        LD      (XO_MODE_DRAW), A
+        OR      A                       ; CY=0
+        RET
+
+XO_FLIP:
+        LD      A, (XO_MODE_DRAW)
+        PUSH    AF
+        CALL    XO_MODE_SHOW
+        POP     AF
+        XOR     001h
+        JP      XO_DRAW_TO
+
+; ============================================================================
+; XO_ROW_AT   - point the VRAM write address at the start of row DE of the
+;               buffer being drawn into, stepping one word a write.
+; XO_ROW_BLIT - the same, then stream a whole row from RAM at HL.
+; Entry: DE = row number, 0 to XO_MODE_H - 1. XO_ROW_BLIT also HL = source,
+;        high byte first, XO_MODE_LLEN words of it.
+; Exit:  CY=0. XO_ROW_BLIT leaves HL past the end and BC = 0.
+;
+; The card adds XM_WR_INCR to its own write address after every word, so a
+; row costs one address set-up and then nothing but data.
+; ============================================================================
+XO_ROW_AT:
+        LD      HL, (XO_MODE_LLEN)
+        CALL    XO_MUL16                ; HL = LLEN * row
+        LD      A, (XO_MODE_DRAW)
+        LD      DE, (XO_MODE_BUF0)
+        OR      A
+        JR      Z, XO_RA_GO
+        LD      DE, (XO_MODE_BUF1)
+XO_RA_GO:
+        ADD     HL, DE
+        LD      DE, 1
+        JP      XO_VRAM_SETW
+
+XO_ROW_BLIT:
+        PUSH    HL                      ; XO_ROW_AT wants DE only
+        CALL    XO_ROW_AT
+        POP     HL
+        LD      BC, (XO_MODE_LLEN)
+        JP      XO_VRAM_BLOCK
+
+; ============================================================================
+; XO_CLEAR - fill the buffer being drawn into with the word in DE.
+; Entry: DE = the word. Exit: CY=0.
+; A 320x240 8bpp buffer is 38,400 words, about 46 ms at 18.432 MHz, so this
+; is a between-frames call and not a per-frame one.
+; ============================================================================
+XO_CLEAR:
+        PUSH    DE
+        LD      DE, 0
+        CALL    XO_ROW_AT               ; row 0 of the draw buffer
+        LD      HL, (XO_MODE_LLEN)
+        LD      DE, (XO_MODE_H)
+        CALL    XO_MUL16                ; words in a whole frame
+        LD      B, H
+        LD      C, L
+        POP     DE
+        JP      XO_VRAM_FILL
+
+; ============================================================================
+; XO_PAL_A - load palette A, the one playfield A reads.
+; XO_PAL_B - load palette B, the overlay's.
+; Entry: IX = source in RAM, high byte first; BC = entry count, 1 to 256.
+; Exit:  CY=0, BC = 0, IX past the end.
+; Each entry is 0x0RGB, four bits a channel.
+; ============================================================================
+XO_PAL_A:
+        LD      HL, XR_COLOR_A_ADDR
+        JP      XO_XR_BLOCK
+
+XO_PAL_B:
+        LD      HL, XR_COLOR_B_ADDR
+        JP      XO_XR_BLOCK
+
+
+; ============================================================================
+; XO_HAS_BLIT - does this card report a blitter?
+;
+; The blitter is a build-time option in the gateware, so a card can answer
+; every other test and still not have one. Anything that depends on it asks
+; first rather than writing blit registers into a card that will ignore them,
+; which looks exactly like a driver bug.
+;
+; Exit: CY=0 and A=1 if the blitter is there, A=0 if not.
+; ============================================================================
+XO_HAS_BLIT:
+        LD      A, XM_FEATURE
+        CALL    XO_REG_RD
+        LD      A, E                    ; low byte holds bits 0 to 7
+        AND     XO_FEAT_BLIT
+        RET     Z                       ; A=0, CY=0
+        LD      A, 1
+        OR      A                       ; CY=0
+        RET
+
+; ============================================================================
+; XO_PIXEL_ON - point the card's pixel addressing at the buffer being drawn
+; into, so XO_PIXEL can plot by coordinate.
+;
+; The card works the address out itself: base + y * width + x / 4. Base and
+; width are not passed per pixel; they are latched here, and the latch is a
+; write to the HIGH byte of SYS_CTRL, which takes them from PIXEL_X and
+; PIXEL_Y. That is why those two are loaded with a base and a width and not a
+; coordinate. Miss this call and every pixel lands relative to word 0.
+;
+; CALL THIS AGAIN AFTER EVERY XO_FLIP OR XO_DRAW_TO. The base belongs to one
+; buffer, so when the buffers swap the latched base is pointing at the one
+; now on screen, and every plot goes to the picture being displayed instead
+; of the one being built.
+;
+; Only 4bpp is set up here: the card divides x by four, which is four pixels
+; to a word, and the nibble mask it picks covers one pixel. At 8bpp the
+; caller would have to double x and ask for the wider mask.
+;
+; Exit: CY=0.
+; ============================================================================
+XO_PIXEL_ON:
+        LD      HL, (XO_MODE_BUF0)
+        LD      A, (XO_MODE_DRAW)
+        OR      A
+        JR      Z, XPO_GOT
+        LD      HL, (XO_MODE_BUF1)
+XPO_GOT:
+        EX      DE, HL
+        LD      A, XM_PIXEL_X           ; PIXEL_X carries the base
+        CALL    XO_REG_WR
+        LD      DE, (XO_MODE_LLEN)
+        LD      A, XM_PIXEL_Y           ; PIXEL_Y carries the row width
+        CALL    XO_REG_WR
+        ; The latch. Only the high byte, written on its own: the low byte of
+        ; SYS_CTRL is the nibble write mask, and the pixel plot sets that for
+        ; itself every time. Bits 1 and 0 here are the mask options, both
+        ; clear for a one-nibble mask that the card does set.
+        LD      A, XM_SYS_CTRL
+        ADD     A, A                    ; the high byte sits at 2n
+        LD      C, A
+        LD      A, (XO_BASE_NOW)
+        ADD     A, C
+        LD      C, A
+        CALL    XO_ENTER_CRIT
+        PUSH    AF                      ; XO_ENTER_CRIT's answer: whether
+                                        ; interrupts were on. XO_EXIT_CRIT
+                                        ; needs it BACK IN A, and the first
+                                        ; version of this routine clobbered
+                                        ; it with the XOR below, so it always
+                                        ; told XO_EXIT_CRIT that interrupts
+                                        ; had been off and they were never
+                                        ; switched on again. The machine then
+                                        ; prints but cannot be typed at,
+                                        ; because serial receive is driven by
+                                        ; an interrupt and the console output
+                                        ; is not. It wedged the author's system
+                                        ; twice before the cause was found.
+        XOR     A                       ; both mask options clear
+        OUT     (C), A
+        POP     AF                      ; give the answer back
+        CALL    XO_EXIT_CRIT
+        XOR     A                       ; CY=0
+        RET
+
+; ============================================================================
+; XO_PIXEL - plot one pixel in the buffer being drawn into.
+;
+; Entry: HL = x, DE = y, A = colour 0 to 15.
+; Exit:  CY=0. HL and DE are kept.
+;
+; Three word writes and the card does the arithmetic: no multiply, no shift
+; and no read-modify-write on the Z180 at all. The colour goes out in all
+; four nibbles and the mask the card set from x picks the one that lands,
+; which is why the whole byte can be written without reading first.
+;
+; Off-screen coordinates are not checked here. One pixel costs three writes
+; and a test would cost more than that, so clipping belongs in the caller
+; where the loop bounds already know the answer.
+;
+; THIS LEAVES THE VRAM WRITE MASK SET to the nibble the last pixel used. Any
+; ordinary write after it would lose the other three nibbles, so
+; XO_VRAM_SETW puts the mask back to all four; every ordinary write sequence
+; starts there, including every text call. Code that writes VRAM without
+; setting an address first must set the mask itself.
+; ============================================================================
+XO_PIXEL:
+        PUSH    HL                      ; x, to give back
+        PUSH    DE                      ; y, to give back and to use
+        AND     00Fh                    ; the colour, spread to all four
+        LD      E, A                    ; nibbles so the card's mask can pick
+        RLCA                            ; whichever one this pixel is
+        RLCA
+        RLCA
+        RLCA
+        OR      E
+        LD      (XO_PIX_COL), A
+
+        EX      DE, HL                  ; DE = x
+        LD      A, XM_PIXEL_X
+        CALL    XO_REG_WR
+        POP     DE                      ; y
+        PUSH    DE
+        LD      A, XM_PIXEL_Y           ; this write sets address and mask
+        CALL    XO_REG_WR
+
+        LD      A, (XO_PIX_COL)
+        LD      D, A
+        LD      E, A
+        LD      A, XM_DATA
+        CALL    XO_REG_WR
+
+        POP     DE
+        POP     HL
+        OR      A                       ; CY=0
+        RET
+
+; ============================================================================
+; XO_BLIT_READY - return once the blitter will accept another operation.
+; XO_BLIT_WAIT  - return once it has actually finished the last one.
+;
+; These are not the same wait and the difference is not academic. The queue
+; is one deep: FULL clears the moment the blitter takes the operation off the
+; queue, with every word of it still to write. So XO_BLIT_READY is what a
+; drawing loop wants, because it lets the Z180 queue the next operation while
+; the card works, and XO_BLIT_WAIT is what you need before READING anything
+; the blit was supposed to write.
+;
+; Getting this wrong cost the probe its first run: a full-screen fill
+; reported the first word correct and the last word untouched, because the
+; read went out while the fill was still crossing the buffer. On a card this
+; is invisible, because by the time you look at the screen the blit is long
+; done. It only shows when a program reads back what it drew.
+;
+; Writing a blit register while FULL is set corrupts the operation still
+; queued, and nothing reports that either.
+;
+; Exit: CY=0.
+; ============================================================================
+XO_BLIT_READY:
+        CALL    XO_STATUS
+        AND     SYS_BLIT_FULL
+        JR      NZ, XO_BLIT_READY
+        OR      A                       ; CY=0
+        RET
+
+XO_BLIT_WAIT:
+        CALL    XO_STATUS
+        AND     SYS_BLIT_IDLE
+        JR      NZ, XO_BLIT_WAIT
+        OR      A                       ; CY=0
+        RET
+
+; ============================================================================
+; XO_BLIT_FILL - fill the whole buffer being drawn into with one colour.
+;
+; Entry: A = colour 0 to 15.
+; Exit:  CY=0, or CY=1 and A = XO_ERR_NOBLIT if the card has no blitter.
+;
+; This is the call the clear exists for. XO_CLEAR writes every word from the
+; Z180, nineteen thousand of them for a 4bpp screen, which is about 31 ms and
+; caps a 320x240 animation near 32 frames a second before it has drawn
+; anything. The blitter does the same fill on the card while the Z180 gets on
+; with the next frame's arithmetic.
+;
+; It returns as soon as the operation is queued, not when it is done, which
+; is the point: the wait is somebody else's problem and XO_BLIT_WAIT is where
+; they pay it.
+; ============================================================================
+XO_BLIT_FILL:
+        PUSH    AF
+        CALL    XO_HAS_BLIT
+        OR      A
+        JR      NZ, XBF_HAVE
+        POP     AF
+        LD      A, XO_ERR_NOBLIT
+        SCF
+        RET
+XBF_HAVE:
+        POP     AF
+        AND     00Fh
+        LD      E, A
+        RLCA
+        RLCA
+        RLCA
+        RLCA
+        OR      E
+        LD      E, A
+        LD      D, A                    ; DE = the colour in all four nibbles
+        PUSH    DE
+        CALL    XO_BLIT_READY           ; the queue, not the card: this only
+                                        ; has to get the operation accepted
+
+        LD      HL, XR_BLIT_CTRL        ; source is a constant, no transparency
+        LD      DE, XO_BLIT_SCONST
+        CALL    XO_XR_WR
+        LD      HL, XR_BLIT_ANDC        ; D = (S AND NOT 0) XOR 0 = S
+        LD      DE, 0
+        CALL    XO_XR_WR
+        LD      HL, XR_BLIT_XOR
+        LD      DE, 0
+        CALL    XO_XR_WR
+        LD      HL, XR_BLIT_MOD_S
+        LD      DE, 0
+        CALL    XO_XR_WR
+        POP     DE
+        LD      HL, XR_BLIT_SRC_S       ; the constant: the colour word
+        CALL    XO_XR_WR
+        LD      HL, XR_BLIT_MOD_D       ; rows are contiguous, so no step
+        LD      DE, 0
+        CALL    XO_XR_WR
+
+        LD      HL, (XO_MODE_BUF0)      ; the buffer being drawn into
+        LD      A, (XO_MODE_DRAW)
+        OR      A
+        JR      Z, XBF_BUF
+        LD      HL, (XO_MODE_BUF1)
+XBF_BUF:
+        EX      DE, HL
+        LD      HL, XR_BLIT_DST_D
+        CALL    XO_XR_WR
+
+        LD      HL, XR_BLIT_SHIFT       ; every nibble, no shift
+        LD      DE, XO_BLIT_ALLNIB
+        CALL    XO_XR_WR
+        LD      HL, (XO_MODE_H)         ; lines minus 1
+        DEC     HL
+        EX      DE, HL
+        LD      HL, XR_BLIT_LINES
+        CALL    XO_XR_WR
+        LD      HL, (XO_MODE_LLEN)      ; words a line minus 1, and GO
+        DEC     HL
+        EX      DE, HL
+        LD      HL, XR_BLIT_WORDS
+        JP      XO_XR_WR
+
+; ============================================================================
+; Filling horizontal runs: XO_SPAN_SETUP once, XO_SPAN_COLOUR when the colour
+; changes, XO_SPAN per run.
+;
+; The first version of this wrote all ten blit registers on every run, and
+; measuring a flat-shaded solid on the board showed why that will not do: 498
+; ms of an 795 ms frame went on filling, against 295 ms for all the floating
+; point arithmetic put together. The demo was measuring this routine and not
+; the FPU.
+;
+; Six of the ten never change from one run to the next, and the colour only
+; changes from one face to the next, so they are split off. What is left per
+; run is three registers: where it starts, which nibbles at each end, and how
+; many words, with the last of those starting the blit.
+;
+; The row's word address is kept from the last call as well. A polygon filler
+; walks down one row at a time, so the usual case is one row further on, which
+; is an add rather than a multiply.
+; ============================================================================
+
+; XO_SPAN_SETUP - the registers that do not change. Call once a frame, after
+; the mode is set and after any XO_PIXEL_ON.
+; Exit: CY=0, or CY=1 and A = XO_ERR_NOBLIT if the card has no blitter.
+XO_SPAN_SETUP:
+        CALL    XO_HAS_BLIT
+        OR      A
+        JR      NZ, XSS_HAVE
+        LD      A, XO_ERR_NOBLIT
+        SCF
+        RET
+XSS_HAVE:
+        CALL    XO_BLIT_READY
+        LD      HL, XR_BLIT_CTRL        ; the source is a constant, not VRAM
+        LD      DE, XO_BLIT_SCONST
+        CALL    XO_XR_WR
+        LD      HL, XR_BLIT_ANDC        ; pass the source through unchanged
+        LD      DE, 0
+        CALL    XO_XR_WR
+        LD      HL, XR_BLIT_XOR
+        LD      DE, 0
+        CALL    XO_XR_WR
+        LD      HL, XR_BLIT_MOD_S
+        LD      DE, 0
+        CALL    XO_XR_WR
+        LD      HL, XR_BLIT_MOD_D
+        LD      DE, 0
+        CALL    XO_XR_WR
+        LD      HL, XR_BLIT_LINES       ; one row at a time
+        LD      DE, 0
+        CALL    XO_XR_WR
+        XOR     A
+        RET
+
+; XO_SPAN_COLOUR - the colour runs are filled with, A = 0 to 15.
+XO_SPAN_COLOUR:
+        AND     00Fh                    ; spread to all four nibbles, so the
+        LD      E, A                    ; card's mask can pick whichever ones
+        RLCA                            ; this run needs
+        RLCA
+        RLCA
+        RLCA
+        OR      E
+        LD      E, A
+        LD      D, A
+        CALL    XO_BLIT_READY
+        LD      HL, XR_BLIT_SRC_S
+        JP      XO_XR_WR
+
+; XO_SPAN - fill pixels x0 to x1 inclusive on one row.
+;
+; Entry: HL = x0, DE = x1, B = row. x0 <= x1, both on screen, row on screen:
+;        a polygon filler already knows all three and a test here would be
+;        paid for on every run.
+; Exit:  CY=0. Returns once the run is QUEUED, not once it is drawn.
+;
+; 4bpp, so four pixels to a word and the ends of a run usually fall inside
+; one. That is what the blitter's first and last word nibble masks are for.
+; Within a word pixels run from the high nibble to the low, so for x mod 4
+; the mask bit is 3 - (x mod 4):
+;
+;   x0 mod 4   first-word mask      x1 mod 4   last-word mask
+;          0   1111                        0   1000
+;          1   0111                        1   1100
+;          2   0011                        2   1110
+;          3   0001                        3   1111
+;
+; When the whole run is inside one word the card ANDs the two together, so
+; that case needs no separate path.
+; ============================================================================
+; XO_ROW_ADDR - the first word of a row, in HL.
+;
+; Entry: HL = row. Exit: HL = its word address in the buffer being drawn
+;        into, CY=0.
+;
+; A polygon filler asks for this once and then steps it by XO_MODE_LLEN a
+; row, which is why XO_SPAN_D takes an address: working the address out from
+; a row number inside the run cost about 7.6 us of a 49 us run, every run,
+; to recompute what the caller already knew.
+XO_ROW_ADDR:
+        LD      DE, (XO_MODE_LLEN)
+        CALL    XO_MUL16
+        LD      DE, (XO_MODE_BUF0)
+        LD      A, (XO_MODE_DRAW)
+        OR      A
+        JR      Z, XRA_B0
+        LD      DE, (XO_MODE_BUF1)
+XRA_B0:
+        ADD     HL, DE
+        OR      A
+        RET
+
+; XO_SPAN - fill pixels x0 to x1 inclusive on row B.
+;
+; Entry: HL = x0, DE = x1, B = row. Exit: CY=0.
+; The friendly one: works the row's address out and hands on to XO_SPAN_D.
+XO_SPAN:
+        PUSH    HL
+        PUSH    DE
+        LD      L, B
+        LD      H, 0
+        CALL    XO_ROW_ADDR
+        LD      B, H
+        LD      C, L
+        POP     DE
+        POP     HL
+        JP      XO_SPAN_D
+
+; XO_SPAN_D - fill pixels x0 to x1 inclusive on the row starting at word BC.
+;
+; Entry: HL = x0, DE = x1, BC = the row's first word, from XO_ROW_ADDR.
+;        x0 <= x1, both on screen: a polygon filler already knows that and a
+;        test here would be paid for on every run.
+; Exit:  CY=0. Returns once the run is QUEUED, not once it is drawn.
+;
+; 4bpp, so four pixels to a word and the ends of a run usually fall inside
+; one. That is what the blitter's first and last word nibble masks are for.
+; Within a word pixels run from the high nibble to the low, so for x mod 4
+; the mask bit is 3 - (x mod 4):
+;
+;   x0 mod 4   first-word mask      x1 mod 4   last-word mask
+;          0   1111                        0   1000
+;          1   0111                        1   1100
+;          2   0011                        2   1110
+;          3   0001                        3   1111
+;
+; When the whole run is inside one word the card ANDs the two together, so
+; that case needs no separate path. Both masks come out of one table indexed
+; by the two ends at once.
+;
+; Nothing here is written to memory and read back: a run was 49 us of which
+; 32 was the Z180 deciding what to send and only 13 was the sending, so this
+; keeps everything in registers and does the ends before the division.
+XO_SPAN_D:
+        ; The queue first. Nothing has been worked out yet, so nothing has to
+        ; be pushed to survive the wait: an earlier version parked three
+        ; values across it and paid the stack traffic on every run.
+XSD_READY:
+IOP_SPRDY:
+        IN      A, (XO_BASE + 000h)
+        AND     SYS_BLIT_FULL
+        JR      NZ, XSD_READY
+
+        ; Everything below stays in BC, DE and HL. IY held the row's address
+        ; for a while and cost 54 T-states a run just getting in and out of
+        ; it: PUSH BC/POP IY here and PUSH IY/POP HL at the writes.
+
+        ; The first word of the run, x0 / 4. x0 is under 512 on a 320-wide
+        ; screen, so its high byte is 0 or 1 and shifting it into A through
+        ; the carry leaves x0's low byte in L, which the masks still need.
+        LD      A, L
+        SRL     H
+        RRA
+        SRL     H
+        RRA
+        LD      H, A                    ; H = the first word, L = x0 low
+
+        ; The mask table index: (x0 mod 4) * 4 + (x1 mod 4).
+        LD      A, L
+        AND     003h
+        ADD     A, A
+        ADD     A, A
+        LD      L, A
+        LD      A, E
+        AND     003h
+        OR      L
+        LD      L, A                    ; L = the index, H = the first word
+
+        ; Words across, minus one, the same way.
+        LD      A, E
+        SRL     D
+        RRA
+        SRL     D
+        RRA
+        SUB     H
+        LD      E, A                    ; E = words across, minus one. The
+                                        ; high byte is always zero: a 320-wide
+                                        ; screen is 80 words, so no run can
+                                        ; reach 256 of them.
+
+        ; Where the run starts: the row's first word plus the word within it.
+        LD      A, H
+        ADD     A, C
+        LD      C, A
+        JR      NC, XSD_NOCY
+        INC     B
+XSD_NOCY:                               ; BC = the first word of the run
+
+        ; Both nibble masks, already joined. The table is 16-byte aligned, so
+        ; a 0 to 15 index added to its low byte cannot carry out of it, which
+        ; saves testing for that.
+        LD      A, L
+        ADD     A, XO_SP_MTAB & 0FFh
+        LD      L, A
+        LD      H, XO_SP_MTAB >> 8
+        LD      L, (HL)                 ; L = the SHIFT high byte
+
+        ; The lock, inline. As two calls it was 4.6 us of a 32 us run, most
+        ; of that the call and return rather than the DI and EI.
+        LD      A, I                    ; P/V := IFF2
+        PUSH    AF
+        DI
+                ; One XR address and four data words: the address steps on by
+                ; itself after each, and BLIT_LINES sits between SHIFT and
+                ; WORDS, so rewriting it with the nothing it already holds is
+                ; cheaper than setting the address a second time.
+                XOR     A
+IOP_SPXA_H:     OUT     (XO_BASE + 008h), A
+                LD      A, XR_BLIT_DST_D & 0FFh
+IOP_SPXA_L:     OUT     (XO_BASE + 009h), A
+                LD      A, B            ; DST_D
+IOP_SPD1_H:     OUT     (XO_BASE + 00Ah), A
+                LD      A, C
+IOP_SPD1_L:     OUT     (XO_BASE + 00Bh), A
+                LD      A, L            ; SHIFT: both masks, no sideways shift
+IOP_SPD2_H:     OUT     (XO_BASE + 00Ah), A
+                XOR     A
+IOP_SPD2_L:     OUT     (XO_BASE + 00Bh), A
+IOP_SPD3_H:     OUT     (XO_BASE + 00Ah), A     ; LINES, still one row
+IOP_SPD3_L:     OUT     (XO_BASE + 00Bh), A
+                XOR     A               ; WORDS, which starts it; its high
+IOP_SPD4_H:     OUT     (XO_BASE + 00Ah), A     ; byte is always zero
+                LD      A, E
+IOP_SPD4_L:     OUT     (XO_BASE + 00Bh), A
+        POP     AF
+        JP      PO, XSD_WASOFF          ; they were off: leave them off
+        EI
+XSD_WASOFF:
+        XOR     A                       ; CY=0
+        RET
+
+; Both nibble masks, already joined: index (x0 mod 4) * 4 + (x1 mod 4).
+; Aligned to 16 bytes so XO_SPAN_D can add the index to the low byte of the
+; address without testing for a carry out of it.
+        DEFS    (16 - ($ & 15)) & 15
+XO_SP_MTAB:
+        DEFB    0F8h, 0FCh, 0FEh, 0FFh        ; x0 mod 4 = 0
+        DEFB    078h, 07Ch, 07Eh, 07Fh        ; x0 mod 4 = 1
+        DEFB    038h, 03Ch, 03Eh, 03Fh        ; x0 mod 4 = 2
+        DEFB    018h, 01Ch, 01Eh, 01Fh        ; x0 mod 4 = 3
+
+
+; ============================================================================
+; XO_MUL16 - HL = HL * DE, shift and add. No Z180 multiply reaches 16 by 16.
+; Entry: HL and DE. Exit: HL = the low 16 bits of the product; BC and DE gone.
+; ============================================================================
+XO_MUL16:
+        LD      B, H
+        LD      C, L
+        LD      HL, 0
+XO_MU_LOOP:
+        LD      A, E
+        AND     001h
+        JR      Z, XO_MU_SKIP
+        ADD     HL, BC
+XO_MU_SKIP:
+        SLA     C
+        RL      B
+        SRL     D
+        RR      E
+        LD      A, D
+        OR      E
+        JR      NZ, XO_MU_LOOP
+        OR      A                       ; CY=0
+        RET
+
+; ============================================================================
+; XO_TEXT_ON  - playfield B becomes an 8x16 text overlay above the bitmap.
+; XO_TEXT_OFF - and blank it again.
+;
+; Entry: HL = VRAM word address for the tilemap, or 0 for XO_TEXT_VRAM.
+; Exit:  CY=0, and XO_TEXT_COLS and XO_TEXT_ROWS say how big it came out.
+;
+; The overlay runs at the card's full resolution, not the bitmap's, so text
+; stays crisp over a doubled picture: 80 columns by 30 rows on a 640x480
+; bitstream, 106 by 30 on the 848x480 one.
+;
+; Nothing has to be loaded for this. The card already holds the Atari ST 8x16
+; font at tile memory 0, and the default palettes already composite B over A:
+; every COLOR_A entry starts with alpha 0 and every COLOR_B entry with alpha
+; $F except entry 0, which is 0 and therefore transparent. So text appears
+; over the bitmap and the bitmap shows through everywhere the text is not.
+;
+; **That default is a caller's to keep.** A demo that writes COLOR_A entries
+; with a high alpha will hide this overlay, and nothing will report it.
+; ============================================================================
+XO_TEXT_ON:
+        LD      A, H
+        OR      L
+        JR      NZ, XO_TX_ADDR
+        LD      HL, XO_TEXT_VRAM
+XO_TX_ADDR:
+        LD      (XO_TEXT_BASE), HL
+
+        LD      A, XM_FEATURE           ; columns follow the bitstream, as the
+        CALL    XO_REG_RD               ; glyphs are 8 native pixels wide
+        LD      A, E
+        AND     FEATURE_MONRES
+        LD      HL, 80                  ; 640 / 8
+        JR      Z, XO_TX_COLS
+        LD      HL, 106                 ; 848 / 8
+XO_TX_COLS:
+        LD      (XO_TEXT_COLS), HL
+        LD      HL, 30                  ; 480 / 16, either way
+        LD      (XO_TEXT_ROWS), HL
+
+        LD      HL, XR_PB_TILE_CTRL
+        LD      DE, XO_TILE_8X16
+        CALL    XO_XR_WR
+        LD      HL, XR_PB_LINE_LEN
+        LD      DE, (XO_TEXT_COLS)      ; one word a character
+        CALL    XO_XR_WR
+        LD      HL, XR_PB_DISP_ADDR
+        LD      DE, (XO_TEXT_BASE)
+        CALL    XO_XR_WR
+        LD      HL, XR_PB_HV_FSCALE
+        LD      DE, 0
+        CALL    XO_XR_WR
+        LD      HL, XR_PB_GFX_CTRL      ; tiled, 1bpp, no repeat, colourbase 0
+        LD      DE, 0
+        CALL    XO_XR_WR
+        RET     C
+        ; Fall into the clear. Whatever was in this part of video memory
+        ; before is somebody else's text, and it would show through this
+        ; program's overlay wherever this program does not write.
+
+; ============================================================================
+; XO_TEXT_CLS - blank the whole overlay.
+; Entry: nothing. Exit: CY=0. The write address is left at the tilemap start.
+;
+; Fills with a space whose colours are both 0. Palette B entry 0 is the one
+; the card leaves transparent, so a cleared overlay shows the bitmap through
+; it rather than a black block over the picture.
+; ============================================================================
+XO_TEXT_CLS:
+        LD      HL, (XO_TEXT_BASE)
+        LD      DE, 1
+        CALL    XO_VRAM_SETW
+        RET     C
+        LD      HL, (XO_TEXT_COLS)
+        LD      DE, (XO_TEXT_ROWS)
+        CALL    XO_MUL16                ; HL = the whole tilemap, in words
+        LD      B, H
+        LD      C, L
+        LD      DE, 00020h              ; a space, both colours 0
+        JP      XO_VRAM_FILL
+
+XO_TEXT_OFF:
+        LD      HL, XR_PB_GFX_CTRL
+        LD      DE, GFX_BLANK
+        JP      XO_XR_WR
+
+; ============================================================================
+; XO_TEXT_COLOUR - the colours XO_TEXT_STR writes from now on.
+; Entry: A = background in the high nibble, foreground in the low one, both
+;        palette B entries 0 to 15. Exit: CY=0.
+; ============================================================================
+XO_TEXT_COLOUR:
+        LD      (XO_TEXT_ATTR), A
+        OR      A                       ; CY=0
+        RET
+
+; ============================================================================
+; XO_TEXT_AT  - point the write address at row D, column E of the overlay.
+; XO_TEXT_STR - write the zero-terminated string at HL from there on.
+; Entry: D = row, E = column for XO_TEXT_AT; HL = the string for XO_TEXT_STR.
+; Exit:  CY=0. XO_TEXT_STR leaves HL on the terminator.
+;
+; Neither clips. A string longer than the line runs onto the next one,
+; because wrapping and truncating are different wishes and a library that
+; guesses between them is worse than one that does neither.
+; ============================================================================
+XO_TEXT_AT:
+        LD      A, E
+        LD      (XO_TEXT_COL), A        ; the column, for after the multiply
+        LD      E, D
+        LD      D, 0                    ; DE = the row
+        LD      HL, (XO_TEXT_COLS)
+        CALL    XO_MUL16                ; HL = cols * row
+        LD      A, (XO_TEXT_COL)
+        LD      E, A
+        LD      D, 0
+        ADD     HL, DE                  ; + the column
+        LD      DE, (XO_TEXT_BASE)
+        ADD     HL, DE
+        LD      DE, 1
+        JP      XO_VRAM_SETW
+
+XO_TEXT_STR:
+        LD      A, (HL)
+        OR      A
+        RET     Z                       ; OR cleared carry
+        LD      E, A
+        LD      A, (XO_TEXT_ATTR)
+        LD      D, A
+        PUSH    HL
+        CALL    XO_VRAM_WR
+        POP     HL
+        RET     C
+        INC     HL
+        JR      XO_TEXT_STR
+
+; What XO_MODE_SET last set up. Read these rather than working them out again;
+; the width in particular depends on which bitstream the card is running.
+XO_MODE_ID:     DEFB    0
+XO_MODE_BPP:    DEFB    0
+XO_MODE_SHOWN:  DEFB    0
+XO_MODE_DRAW:   DEFB    0
+XO_MODE_W:      DEFW    0               ; visible pixels across
+XO_MODE_H:      DEFW    0               ; visible pixels down
+XO_MODE_LLEN:   DEFW    0               ; VRAM words a row
+XO_MODE_GFX:    DEFW    0               ; the GFX_CTRL word written
+XO_MODE_BUF0:   DEFW    0               ; VRAM word address of buffer 0
+XO_MODE_BUF1:   DEFW    0               ; and buffer 1, same as 0 in mode 0
+
+XO_PIX_COL:     DEFB    0               ; XO_PIXEL's colour, spread to a byte
+
+; And what XO_TEXT_ON set up.
+XO_TEXT_ATTR:   DEFB    00Fh            ; white on black to start with
+XO_TEXT_COL:    DEFB    0               ; scratch for XO_TEXT_AT
+XO_TEXT_BASE:   DEFW    0               ; VRAM word address of the tilemap
+XO_TEXT_COLS:   DEFW    0
+XO_TEXT_ROWS:   DEFW    0
+
+; The base in force. XO_SET_BASE keeps it in step with the patched ports.
+XO_BASE_NOW:    DEFB    XO_BASE

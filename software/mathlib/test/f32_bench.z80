@@ -1,0 +1,58 @@
+; Time one float operation through the library binding, which is what a C
+; program actually pays. Assemble with -DOP=n -DNITER=n; the harness is run
+; twice, at NITER=0 and NITER=N, and the difference divided by N.
+;   OP 0 add   1 mul   2 div   3 sqrt   4 cos
+        ORG     0100h
+IFNDEF NITER
+        defc NITER = 100
+ENDIF
+IFNDEF OP
+        defc OP = 0
+ENDIF
+
+T_START:
+        CALL    _fpu_start
+        OR      A
+IF NITER > 0
+        LD      BC, NITER
+LOOP:
+        PUSH    BC
+IF OP < 3
+        LD      HL, (F1P5 + 2)
+        PUSH    HL
+        LD      HL, (F1P5 + 0)
+        PUSH    HL
+        LD      HL, (F2P25 + 0)
+        LD      DE, (F2P25 + 2)
+IF OP = 0
+        CALL    l_f32_add
+ENDIF
+IF OP = 1
+        CALL    l_f32_mul
+ENDIF
+IF OP = 2
+        CALL    l_f32_div
+ENDIF
+ELSE
+        LD      HL, (F2P25 + 0)
+        LD      DE, (F2P25 + 2)
+IF OP = 3
+        CALL    sqrt_fastcall
+ENDIF
+IF OP = 4
+        CALL    cos_fastcall
+ENDIF
+ENDIF
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, LOOP
+ENDIF
+T_END:
+        HALT
+
+        INCLUDE "mc68882_f32.asm"
+
+F1P5:    DEFB   000h, 000h, 0C0h, 03Fh  ; 1.5
+F2P25:   DEFB   000h, 000h, 010h, 040h  ; 2.25

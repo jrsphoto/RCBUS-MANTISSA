@@ -1,0 +1,120 @@
+; respscope.z80 - what does the Response CIR say while the chip is working?
+;
+; FPU_SEQ_RR assumes a busy chip sets Come Again (bit 7 of the MSB). Spinning
+; on that made the Mandelbrot kernel slower rather than faster, so the
+; assumption is worth checking against the chip. Sends one command with raw
+; OUTs and then samples the response pair sixteen times as fast as the Z180
+; can, for a short operation and a long one.
+;
+; Built as a CP/M .COM. Base $40 only, which is what _fpu_start sets.
+        ORG     0100h
+        JP      START
+
+BDOS    EQU     0005h
+R_H     EQU     040h
+R_L     EQU     041h
+C_H     EQU     04Ah
+C_L     EQU     04Bh
+
+START:
+        CALL    FPU_INIT                ; base $40 is the assembled default
+        CALL    FPU_LOCK_GET
+        JP      C, NOFPU
+
+        LD      DE, 05F32h              ; FMOVECR 1.0 -> FP6, to have a value
+        CALL    FPU_OP_RR_I
+        JP      C, NOFPU
+
+        LD      DE, MSG_ADD
+        CALL    PRSTR
+        LD      DE, 01B22h              ; FADD.X FP6, FP6   (56 cycles, 2.2 us)
+        CALL    SAMPLE
+        CALL    SHOW
+        CALL    FPU_WAIT_IDLE
+
+        LD      DE, MSG_COS
+        CALL    PRSTR
+        LD      DE, 01B1Dh              ; FCOS.X FP6, FP6   (394 cycles, 16 us)
+        CALL    SAMPLE
+        CALL    SHOW
+        CALL    FPU_WAIT_IDLE
+
+        CALL    FPU_LOCK_PUT
+        RET
+
+; Send the command word in DE with raw OUTs, then grab sixteen response pairs
+; back to back with nothing in between.
+SAMPLE:
+        LD      HL, BUF
+        LD      A, D
+        OUT     (C_H), A
+        LD      A, E
+        OUT     (C_L), A
+        LD      B, 16
+SLOOP:
+        IN      A, (R_H)
+        LD      (HL), A
+        INC     HL
+        IN      A, (R_L)
+        LD      (HL), A
+        INC     HL
+        DJNZ    SLOOP
+        RET
+
+SHOW:
+        LD      HL, BUF
+        LD      B, 16
+SHLOOP:
+        PUSH    BC
+        LD      A, (HL)
+        INC     HL
+        CALL    PRHEX8
+        LD      A, (HL)
+        INC     HL
+        CALL    PRHEX8
+        LD      DE, MSG_SP
+        CALL    PRSTR
+        POP     BC
+        DJNZ    SHLOOP
+        LD      DE, MSG_NL
+        JP      PRSTR
+
+NOFPU:
+        LD      DE, MSG_NOFPU
+        JP      PRSTR
+
+PRSTR:  LD      C, 9
+        JP      BDOS
+PRHEX8:
+        PUSH    HL
+        PUSH    AF
+        RRCA
+        RRCA
+        RRCA
+        RRCA
+        CALL    PRNIB
+        POP     AF
+        CALL    PRNIB
+        POP     HL
+        RET
+PRNIB:
+        AND     00Fh
+        ADD     A, 090h
+        DAA
+        ADC     A, 040h
+        DAA
+        PUSH    HL
+        LD      E, A
+        LD      C, 2
+        CALL    BDOS
+        POP     HL
+        RET
+
+        INCLUDE "mc68882.z80"
+
+MSG_ADD:  DEFB  13,10,"after FADD.X FP6,FP6:",13,10,"$"
+MSG_COS:  DEFB  13,10,"after FCOS.X FP6,FP6:",13,10,"$"
+MSG_SP:   DEFB  " $"
+MSG_NL:   DEFB  13,10,"$"
+MSG_NOFPU: DEFB 13,10,"no FPU",13,10,"$"
+BUF:      DEFS  32

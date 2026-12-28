@@ -1,0 +1,80 @@
+; Drive vidtri with a set of triangles under the simulator and leave the
+; result in VRAM for test/check_tri.py to compare against a rasteriser written
+; independently on the desktop.
+;
+; vidtri is the riskiest piece of assembly in this demo: three points sorted
+; by y, two edges walked without a divide, a span a scanline, and ends that
+; have to be clamped because a span running off one row would wrap onto the
+; next. None of that is visible from looking at it. The cases here are the
+; ones that go wrong: flat tops, flat bottoms, a triangle with no height,
+; spans narrower than one word, and corners off every edge of the screen.
+;
+; It is built and run twice: once as the board draws it, a run at a time
+; through the blitter, and once with -DPIXPATH, which is the path a card
+; built without a blitter takes. The two have to agree with the rasteriser
+; and so with each other.
+;
+; Everything is drawn into buffer 1, which is never displayed.
+
+        ORG     00100h
+
+        LD      SP, 0FF00h
+        CALL    XO_INIT
+        JP      C, TT_END
+        LD      A, XO_MODE_4BPP2
+        CALL    XO_MODE_SET
+        JP      C, TT_END
+        CALL    XO_MODE_SHOW
+        LD      A, 1
+        CALL    XO_DRAW_TO
+        LD      DE, 0
+        CALL    XO_CLEAR
+        CALL    XO_PIXEL_ON
+        CALL    XO_SPAN_SETUP           ; the blit registers a run does not change
+        JP      C, TT_END
+        IFDEF   PIXPATH
+        XOR     A                       ; assemble with -DPIXPATH and vidtri
+        LD      (HASBLIT), A            ; draws a pixel at a time instead of
+        ENDIF                           ; a run at a time; see build.sh tri
+
+        LD      IX, TRILIST
+        LD      B, NTRI
+TT_LOOP:
+        PUSH    BC
+        PUSH    IX
+        PUSH    IX
+        POP     HL
+        CALL    _vidtri
+        CALL    XO_BLIT_WAIT
+        POP     IX
+        LD      DE, 14
+        ADD     IX, DE
+        POP     BC
+        DJNZ    TT_LOOP
+
+TT_END:
+        HALT
+
+; x0 y0 x1 y1 x2 y2 colour, seven words each.
+NTRI    EQU     14
+TRILIST:
+        DEFW    10, 4, 40, 4, 25, 20, 1       ; flat top
+        DEFW    50, 4, 80, 20, 50, 20, 2      ; flat bottom
+        DEFW    100, 4, 130, 12, 100, 20, 3   ; general, point left
+        DEFW    160, 4, 190, 20, 140, 20, 4   ; general, point right
+        DEFW    200, 4, 201, 4, 200, 6, 5     ; narrower than one word
+        DEFW    220, 10, 240, 10, 230, 10, 6  ; no height at all
+        DEFW    -20, 30, 30, 30, 5, 50, 7     ; off the left
+        DEFW    300, 30, 340, 30, 320, 50, 8  ; off the right
+        DEFW    60, -10, 100, -10, 80, 15, 9  ; off the top
+        DEFW    200, 200, 260, 200, 230, 280, 11  ; off the bottom
+        DEFW    262, -30, 292, -30, 277, 270, 12  ; taller than the screen
+        DEFW    150, -60, 200, -60, 175, -20, 13  ; wholly above it
+        ; Two faces sharing an edge, which is what a solid is made of. The
+        ; shared edge runs from (40,100) to (90,150); both triangles are drawn
+        ; in the same colour and the union of them has to be a solid quad with
+        ; no line of background showing down the join.
+        DEFW    40, 100, 110, 100, 90, 150, 10
+        DEFW    40, 100, 90, 150, 20, 150, 10
+
+        INCLUDE "cube3d_vid.asm"

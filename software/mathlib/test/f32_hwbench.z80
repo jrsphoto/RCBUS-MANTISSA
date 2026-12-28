@@ -1,0 +1,231 @@
+; ============================================================================
+; f32_hwbench.z80 - time the float backend on the real board.
+;
+; The simulator models the protocol but not the chip"s arithmetic, so every
+; figure from ./build.sh is protocol only (open issue F7). This runs the same
+; operations against the Xosera card"s free-running timer, XM_TIMER at $A4 and
+; $A5, which counts 0.1 ms a tick. Reading the high byte latches the low, so
+; the 16-bit read cannot tear.
+;
+; An empty loop of the same shape is timed first, so the per-operation figure
+; is (phase - empty) / NITER.
+;
+; Built as a CP/M .COM: it prints the readings itself through BDOS and returns
+; to the CCP, so nothing has to dump memory afterwards. The counts printed are
+; elapsed ticks for NITER iterations with the empty loop already subtracted,
+; in hex, 0.1 ms a tick.
+;
+; The system tick interrupt runs during this, which adds a little to every
+; phase equally; at 50 Hz with a short handler it is a fraction of a per cent
+; and it does not change the comparison between phases.
+; ============================================================================
+        ORG     0100h
+
+IFNDEF NITER
+        defc NITER = 1000
+ENDIF            ; 0.1 ms ticks: ~1450 for a 145 us op
+XOSERA_TIMER_H  EQU     0A4h
+XOSERA_TIMER_L  EQU     0A5h
+
+START:
+        CALL    _fpu_start
+        LD      A, L
+        LD      (STARTRC), A
+        OR      A
+        JR      Z, GO
+        LD      DE, MSG_NOFPU
+        LD      C, 9
+        JP      0005h
+MSG_NOFPU: DEFB 13,10,"No FPU answered. Is the card in?",13,10,"$"
+GO:
+
+        CALL    RDTIME
+        LD      (TIMES + 0), HL
+
+; --- phase 1: an empty loop, the baseline
+        LD      BC, NITER
+P1:     PUSH    BC
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, P1
+        CALL    RDTIME
+        LD      (TIMES + 2), HL
+
+; --- phase 2: add
+        LD      BC, NITER
+P2:     PUSH    BC
+        CALL    ARG2
+        CALL    l_f32_add
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, P2
+        CALL    RDTIME
+        LD      (TIMES + 4), HL
+
+; --- phase 3: multiply
+        LD      BC, NITER
+P3:     PUSH    BC
+        CALL    ARG2
+        CALL    l_f32_mul
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, P3
+        CALL    RDTIME
+        LD      (TIMES + 6), HL
+
+; --- phase 4: divide
+        LD      BC, NITER
+P4:     PUSH    BC
+        CALL    ARG2
+        CALL    l_f32_div
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, P4
+        CALL    RDTIME
+        LD      (TIMES + 8), HL
+
+; --- phase 5: sqrt
+        LD      BC, NITER
+P5:     PUSH    BC
+        LD      HL, (F2P25 + 0)
+        LD      DE, (F2P25 + 2)
+        CALL    sqrt_fastcall
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, P5
+        CALL    RDTIME
+        LD      (TIMES + 10), HL
+
+; --- phase 6: cos
+        LD      BC, NITER
+P6:     PUSH    BC
+        LD      HL, (F2P25 + 0)
+        LD      DE, (F2P25 + 2)
+        CALL    cos_fastcall
+        POP     BC
+        DEC     BC
+        LD      A, B
+        OR      C
+        JR      NZ, P6
+        CALL    RDTIME
+        LD      (TIMES + 12), HL
+BENCH_END:
+
+; --- report
+        LD      DE, MSG_HDR
+        CALL    PRSTR
+        LD      HL, (TIMES + 2)
+        LD      DE, (TIMES + 0)
+        CALL    SUBPR                   ; the empty loop itself
+        LD      DE, MSG_ADD
+        CALL    PRSTR
+        LD      HL, (TIMES + 4)
+        LD      DE, (TIMES + 2)
+        CALL    SUBPR
+        LD      DE, MSG_MUL
+        CALL    PRSTR
+        LD      HL, (TIMES + 6)
+        LD      DE, (TIMES + 4)
+        CALL    SUBPR
+        LD      DE, MSG_DIV
+        CALL    PRSTR
+        LD      HL, (TIMES + 8)
+        LD      DE, (TIMES + 6)
+        CALL    SUBPR
+        LD      DE, MSG_SQRT
+        CALL    PRSTR
+        LD      HL, (TIMES + 10)
+        LD      DE, (TIMES + 8)
+        CALL    SUBPR
+        LD      DE, MSG_COS
+        CALL    PRSTR
+        LD      HL, (TIMES + 12)
+        LD      DE, (TIMES + 10)
+        CALL    SUBPR
+        LD      DE, MSG_END
+        CALL    PRSTR
+        RET
+
+; HL = HL - DE, printed as four hex digits then a newline.
+SUBPR:
+        OR      A
+        SBC     HL, DE
+        CALL    PRHEX16
+        LD      DE, MSG_NL
+PRSTR:
+        LD      C, 9
+        JP      0005h
+
+PRHEX16:
+        LD      A, H
+        CALL    PRHEX8
+        LD      A, L
+PRHEX8:
+        PUSH    AF
+        RRCA
+        RRCA
+        RRCA
+        RRCA
+        CALL    PRNIB
+        POP     AF
+PRNIB:
+        AND     00Fh
+        ADD     A, 090h
+        DAA
+        ADC     A, 040h
+        DAA
+        PUSH    HL
+        LD      E, A
+        LD      C, 2
+        CALL    0005h
+        POP     HL
+        RET
+
+MSG_HDR:  DEFB  13,10,"MC68882 float backend, ticks of 0.1 ms per 1000 ops",13,10
+          DEFB  "empty loop   $"
+MSG_ADD:  DEFB  "add          $"
+MSG_MUL:  DEFB  "multiply     $"
+MSG_DIV:  DEFB  "divide       $"
+MSG_SQRT: DEFB  "sqrt         $"
+MSG_COS:  DEFB  "cos          $"
+MSG_END:  DEFB  13,10,"$"
+MSG_NL:   DEFB  13,10,"$"
+
+; Push 1.5 as the left operand and put 2.25 in DEHL as the right, which is
+; how sccz80 hands a binary operation over. The pushed word has to go back
+; above this routine"s own return address.
+ARG2:
+        POP     DE                      ; our return
+        LD      HL, (F1P5 + 2)
+        PUSH    HL
+        LD      HL, (F1P5 + 0)
+        PUSH    HL
+        PUSH    DE
+        LD      HL, (F2P25 + 0)
+        LD      DE, (F2P25 + 2)
+        RET
+
+; HL = XM_TIMER, 0.1 ms a count.
+RDTIME:
+        IN      A, (XOSERA_TIMER_H)     ; latches the low byte
+        LD      H, A
+        IN      A, (XOSERA_TIMER_L)
+        LD      L, A
+        RET
+
+        INCLUDE "mc68882_f32.asm"
+
+F1P5:    DEFB   000h, 000h, 0C0h, 03Fh  ; 1.5
+F2P25:   DEFB   000h, 000h, 010h, 040h  ; 2.25
+STARTRC: DEFB   0FFh
+TIMES:   DEFW   0FFFFh, 0FFFFh, 0FFFFh, 0FFFFh, 0FFFFh, 0FFFFh, 0FFFFh
