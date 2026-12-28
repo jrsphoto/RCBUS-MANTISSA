@@ -1,83 +1,70 @@
-# MANTISSA: a hardware floating-point card for RCBus
+# MANTISSA
 
-MANTISSA puts a Motorola **MC68882** floating-point chip on an 80-pin RCBus card, for Z180 systems running CP/M under RomWBW. The chip was made to sit beside a 68020 or 68030. Here a single GAL makes it look like 32 ordinary I/O ports.
+A floating-point card for 80-pin RCBus systems, built around the Motorola MC68882. It's meant for a Z180 running CP/M under RomWBW.
 
-> ## The PCB layout currently has an error. Do not order boards yet.
->
-> The KiCad files in this repository are part way through a change (two resistor packs, RN1 and RN2, being merged into one) and the board has shorts and missing connections. It is being fixed. The Gerbers in `hardware/fabrication` were made from an earlier layout and do not match the current KiCad files. Please wait until this note is gone before having boards made from either.
+> **Don't order boards from these files yet.** The PCB layout has an error in it. I'm partway through swapping two resistor packs (RN1 and RN2) for a single one, and right now the board has shorts and missing connections. The Gerbers in `hardware/fabrication` came from an earlier layout and don't match the KiCad files. I'll take this note out when it's fixed.
 
 <!-- PHOTO: assembled card, whole board, goes here (images/card.jpg) -->
 
-## What it does
+The 68882 was designed as the math coprocessor for the 68020 and 68030, but it also has a mode that lets it sit on an 8-bit bus as a peripheral. That's how it's used here. A GAL handles the address decoding and bus timing, and the Z180 talks to the chip through 32 I/O ports, normally `$40` to `$5F`. A DIP switch moves them if something else is already there.
 
-- Eight 80-bit registers, with add, subtract, multiply, divide, square root, trigonometry, logs and exponentials in hardware
-- Works from C: `float` and `double` in z88dk go through the card
-- Works from Z180 assembly, which is where it is fastest
-- Runs from its own 25 MHz oscillator and holds the Z180 with `/WAIT` until each byte is ready
-- Eight switch-selectable base addresses, 32 ports each, normally `$40` to `$5F`
-- An empty FPU socket does not hang the machine
+The FPU runs from its own 25 MHz oscillator and uses `/WAIT` to hold the Z180 until it's ready. You can leave the FPU socket empty and the machine will still boot.
 
-## How fast it is
+C programs built with z88dk can use the card for `float` or `double`. There's also an assembly driver, which you'll want for anything speed-critical.
 
-Measured on the real board, against z88dk's `math32` software float, on an 18.432 MHz Z180:
+## Speed
 
-| One operation from C, `float` | Software | This card | |
+These were timed on the real board with an 18.432 MHz Z180. The software column is z88dk's `math32`.
+
+| `float` operation, from C | Software | Card | |
 |---|---:|---:|---|
-| square root | 1257 us | 137 us | **9.2x faster** |
-| cosine | 1131 us | 144 us | **7.9x faster** |
-| divide | 945 us | 182 us | **5.2x faster** |
+| square root | 1257 us | 137 us | 9.2x faster |
+| cosine | 1131 us | 144 us | 7.9x faster |
+| divide | 945 us | 182 us | 5.2x faster |
 | multiply | 64 us | 183 us | 2.9x slower |
 | add | 31 us | 183 us | 6.0x slower |
 
-Adds and multiplies are slower because moving the numbers over an 8-bit bus costs more than the sum. Code that keeps its numbers inside the chip avoids that:
+Yes, adding and multiplying from C is slower with the card. It takes longer to push the numbers across an 8-bit bus than it does to add them in software. The way around it is to load the numbers once and leave them in the FPU's registers for the whole calculation, which is what the demos do:
 
-| Whole program | Card compared with software |
-|---|---|
-| Clifford attractor, four sines and cosines a point | **10.8x** faster |
-| Mandelbrot, 320x240 | **2.27x** faster |
-| Rotating lit solid, 80 faces | **2.2x** the frame rate |
+| Demo | Speedup over software |
+|---|---:|
+| Clifford attractor | 10.8x |
+| Mandelbrot, 320x240 | 2.27x |
+| Rotating solid, 80 faces | 2.2x |
 
-[docs/performance.md](docs/performance.md) has the full figures and [docs/writing-fast-code.md](docs/writing-fast-code.md) says how to get the most from it.
+There are more measurements in [performance.md](docs/performance.md), and some advice in [writing-fast-code.md](docs/writing-fast-code.md).
 
-## Status
+## What works so far
 
-| Part | State |
-|---|---|
-| First board | Built and working; passes all 28 tests in `fpu_diag` |
-| Current PCB layout | **Has an error, being fixed. See the note above** |
-| GAL program | Working on the board |
-| Driver | Working |
-| C math library | Working, except `pow`, `floor`, `ceil` and printing with `%f`, which are not written yet |
-| Demos | Three, all run on the board |
+The first board works and passes all 28 tests in `fpu_diag`. It was built from the earlier layout, before the resistor change. The driver and all three demos have been run on it.
 
-## Try it
+The C library still needs `pow`, `floor` and `ceil`. `printf` with `%f` doesn't link yet either, so for now you have to print scaled integers. The starter program shows how.
 
-You need [z88dk](https://github.com/z88dk/z88dk) (2.4 was used here) on Linux or something like it.
+## Building a program
+
+You'll need [z88dk](https://github.com/z88dk/z88dk). I used version 2.4 on Linux.
 
 ```
 cd software/examples/hello
 ./build.sh
 ```
 
-That makes `build/HELLO.COM`. Copy it to the CP/M machine and run it. With no card you can still run everything, using the [simulator](simulator/README.md).
+Copy `build/HELLO.COM` to the CP/M machine and run it. If you don't have a card, the [simulator](simulator/README.md) will run it on a PC.
 
-## Where things are
+## What's in the repository
 
-| Folder | |
+| Folder | Contents |
 |---|---|
-| [hardware](hardware/README.md) | KiCad project, schematic PDF, GAL program, fabrication files |
-| [software](software/README.md) | driver, C math library, Xosera video library, diagnostic, starter program |
-| [demos](demos/README.md) | Mandelbrot, Clifford attractor, rotating solid |
-| [simulator](simulator/README.md) | runs the software with no card fitted |
-| [docs](docs/README.md) | how the card works, building it, programming it |
+| [hardware](hardware/README.md) | KiCad project, schematic PDF, GAL source and fabrication files |
+| [software](software/README.md) | FPU driver, C library, Xosera video library, `fpu_diag` and the starter program |
+| [demos](demos/README.md) | the three demos listed above, which need a Xosera video card |
+| [simulator](simulator/README.md) | z88dk's Z180 simulator with the FPU and Xosera added |
+| [docs](docs/README.md) | build guide, programming guide and an explanation of how the card works |
 
-## Licence
+## License
 
-- Everything outside `hardware` is under the [MIT licence](LICENSE).
-- Everything in `hardware` is under the [CERN Open Hardware Licence v2, Permissive](hardware/LICENSE).
+The `hardware` folder is under [CERN-OHL-P v2](hardware/LICENSE). Everything else is [MIT](LICENSE).
 
-## Thanks
+## Credits
 
-- [z88dk](https://github.com/z88dk/z88dk), the compiler, assembler and simulator underneath the software here
-- [Xosera](https://github.com/XarkLabs/Xosera) by Xark, and [XOSERA_RCBUS](https://github.com/codesmythe/XOSERA_RCBUS), the video card the demos draw on
-- [RomWBW](https://github.com/wwarthen/RomWBW), the firmware the machine runs
+The software is built with [z88dk](https://github.com/z88dk/z88dk), and the simulator is a modified copy of its `ticks` program. The demos draw on [Xosera](https://github.com/XarkLabs/Xosera), Xark's FPGA video card, using the [RCBus version](https://github.com/codesmythe/XOSERA_RCBUS) by codesmythe. The machine itself runs [RomWBW](https://github.com/wwarthen/RomWBW).
