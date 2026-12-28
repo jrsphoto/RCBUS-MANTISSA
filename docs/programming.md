@@ -1,82 +1,66 @@
 # Programming guide
 
-## Which way to use the card
+The card helps most with square roots, trig, logs, exponentials and division. A C program that uses a lot of those gets faster just by linking the library. For loops that are mostly adds and multiplies, you'll need assembly that keeps its values in FP0 to FP7, because moving them back and forth costs more than the arithmetic. [Writing fast code](writing-fast-code.md) has the numbers.
 
-```
-  Is it mostly sqrt, sin, cos, log, exp or divide?
-      yes --> write C, use the math library
-      no  --> is it a loop doing many sums on a few numbers?
-                 yes --> write that loop in assembly, keep the numbers in FP0-FP7
-                 no  --> software float is probably faster
-```
+## C
 
-[Writing fast code](writing-fast-code.md) has the measurements behind that.
+Start by copying `software/examples/hello`. Its build script has the z88dk options you need.
 
-## From C
-
-Copy `software/examples/hello`. It has a source file and a build script that work, and the script shows the options z88dk needs.
-
-Pick one library for the whole program:
+There are two libraries, and a program can only use one of them because they define the same names:
 
 | | `float` | `double` |
 |---|---|---|
 | File | `mathlib/mc68882_f32.asm` | `mathlib/mc68882_f64.asm` |
-| Digits | about 7 | about 16 |
-| One sum or multiply | 183 us (measured) | 394 us (simulated; expect more) |
+| Precision | about 7 digits | about 16 digits |
+| Time for an add or multiply | 183 us, measured | 394 us, simulated (the real figure will be higher) |
 
-They cannot be mixed: both supply the same names.
-
-Declare and call these:
+Your program has to declare these two functions:
 
 ```c
-extern int fpu_start(void);   /* once, before any maths. 0 = the card answered */
-extern int fpu_errno(void);   /* last error, 0 = none. Reading it clears it */
+extern int fpu_start(void);   /* call once before any math; 0 means the card answered */
+extern int fpu_errno(void);   /* last error, 0 if none; reading it clears it */
 ```
 
-A maths operation that fails gives zero, because C has nowhere to report an error. Call `fpu_errno()` after a calculation that matters.
+If a math operation fails, it returns zero, since C has no way to report the error from `a + b`. Call `fpu_errno()` after anything important.
 
-### What works
-
-`+ - * /`, all comparisons, conversion to and from integers, and:
+Arithmetic, comparisons and integer conversions all work, along with these functions:
 
 `sqrt sin cos tan asin acos atan sinh cosh tanh exp exp2 exp10 log log2 log10 fabs`
 
-### What does not, yet
+The ones below aren't written yet and will give you a link error:
 
-| | What happens | Do this instead |
-|---|---|---|
-| `printf("%f")` | does not link | print a scaled whole number: `printf("%ld", (long)(x * 1000.0))` |
-| `pow` | does not link | `exp(y * log(x))` when x is above zero |
-| `floor`, `ceil` | do not link | convert to `long` and back, which rounds toward zero |
-
-## From assembly
-
-Include `software/driver/mc68882.z80`, call `FPU_INIT` once, then use the entry points. Each one has a comment saying what it takes and returns.
-
-| Entry | Does |
+| Missing | Workaround |
 |---|---|
-| `FPU_INIT` | find the FPU and get it ready |
-| `FPU_SET_BASE` | use a base address other than `$40` |
-| `FPU_LOAD_FPN`, `FPU_STORE_FPN` | move a number in or out of any register, in any format but packed decimal |
-| `FPU_OP_RR` | one operation between two registers |
-| `FPU_SEQ_RR` | a list of them, the quickest way |
-| `FPU_TEST_COND` | ask a question about the last result |
-| `FPU_ADD`, `FPU_SIN`, `FPU_SQRT` and so on | one complete operation on doubles in memory |
-| `FPU_LOAD_PI`, `FPU_LOAD_E` | constants from inside the chip |
-| `FPU_SAVE`, `FPU_RESTORE` | the chip's internal state. Not FP0 to FP7: save those yourself |
+| `printf("%f")` | print a scaled integer, e.g. `printf("%ld", (long)(x * 1000.0))` |
+| `pow` | `exp(y * log(x))`, if x is greater than zero |
+| `floor`, `ceil` | convert to `long` and back, which rounds toward zero |
 
-Three things to know:
+## Assembly
 
-- **Errors** come back with carry set and a code in A. `ERR_NO_DEVICE` (2) means nothing answered.
-- **IX and IY** are kept. Everything else may change.
-- **Doubles** are ordinary little-endian IEEE in memory. The driver turns them round for the chip.
+Include `software/driver/mc68882.z80` and call `FPU_INIT` once. Each entry point has a comment describing its inputs and outputs. These are the main ones:
 
-The Mandelbrot in `demos/mandelbrot/src/mandel_kernel.inc` is a good loop to learn from.
+| Entry | Use |
+|---|---|
+| `FPU_INIT` | finds the FPU and gets it ready |
+| `FPU_SET_BASE` | changes the base address from `$40` |
+| `FPU_LOAD_FPN`, `FPU_STORE_FPN` | move a number to or from any register, in any format except packed decimal |
+| `FPU_OP_RR` | runs one register-to-register operation |
+| `FPU_SEQ_RR` | runs a list of them, which is the fastest way |
+| `FPU_TEST_COND` | tests the result of a comparison |
+| `FPU_ADD`, `FPU_SIN`, `FPU_SQRT` etc. | complete operations on doubles in memory |
+| `FPU_LOAD_PI`, `FPU_LOAD_E` | load constants from the chip's ROM |
+| `FPU_SAVE`, `FPU_RESTORE` | save the chip's internal state. This doesn't include FP0 to FP7 |
+
+Errors come back with carry set and a code in A. Code 2, `ERR_NO_DEVICE`, means nothing answered. IX and IY are preserved, and you should assume the other registers aren't.
+
+Doubles are stored in memory as normal little-endian IEEE values, and the driver reverses the bytes for the chip.
+
+For an example of a tight loop, look at `demos/mandelbrot/src/mandel_kernel.inc`.
 
 ## Interrupts
 
-The driver has a lock. An interrupt routine that calls it while the main program is part way through gets `ERR_BUSY` back. It should give up, not wait: the main program cannot finish while the interrupt routine is running.
+The driver uses a lock so that two pieces of code can't be partway through an operation at once. If an interrupt handler calls the driver while the main program has the lock, it gets `ERR_BUSY`. The handler has to give up at that point, because the main program can't release the lock until the handler returns.
 
-## Trying it without a card
+## Running without a card
 
-See the [simulator](../simulator/README.md).
+The [simulator](../simulator/README.md) runs all of this on a PC.

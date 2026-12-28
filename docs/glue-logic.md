@@ -1,33 +1,35 @@
-# Glue logic - one GAL plus the bring-up extras (rev C, 2026-12-11)
+# Glue logic (rev C)
 
-Rev C uses one ATF22V10C GAL (U2, decision D10) for all the glue logic. Section 6 lists every pin of every part. Why each piece exists: `docs/bus-timing.md` (the FPU's requirements) and `docs/design-decisions.md` (D8, D10, D11).
+All the glue logic is in one ATF22V10C GAL, U2. The pin lists are in section 6. For the reasons behind the design, see [bus-timing.md](bus-timing.md) and D8 to D12 in [design-decisions.md](design-decisions.md).
 
-## 1. What the GAL does, in plain terms
+This page describes the first board, which has two resistor packs, RN1 and RN2.
 
-The GAL watches the bus and, when the Z180 talks to the FPU, produces four signals in the right order:
+## 1. What the GAL does
 
-1. **Chip select** (`/FPU_CS`): switches on at the first clock edge of an FPU I/O cycle, when /IORQ is low, /M1 is high and A7-A5 match the switch. Switches off at the first clock edge after the cycle ends, so it outlasts the strobe.
-2. **Data strobe** (`/FPU_DS`, which also drives the FPU's /AS): starts two clock edges after chip select, which is later than every FPU setup time needs. Ends the moment /RD or /WR ends, so read data stays on the bus until the Z180 has taken it.
-3. **Read/write** (`R/W`): goes high when a read strobe starts and low when a write strobe starts, and otherwise holds. It never changes at the end of a cycle.
-4. **/WAIT**: pulled low from chip select until the FPU answers on /DSACK0, so the Z180 waits however long the FPU takes. Open drain: it only pulls low or lets go. It is only ever driven while `FPU_SENSE` is low, so an empty FPU socket cannot hold the bus.
+The GAL generates four signals when the Z180 accesses the FPU:
 
-With no FPU fitted, RN2 pulls `FPU_SENSE` high and the card never drives /WAIT: the Z180 finishes the cycle and reads a floating bus instead of stopping dead. This does not cover an FPU that is fitted but silent. The FPU withholds /DSACK0 on purpose as flow control, with no stated time limit on operand CIR transfers (User's Manual 10.5), so a timeout in the GAL would fire during normal transfers and corrupt them. Remove the JP2 shunt for that case.
+1. `/FPU_CS`, chip select. It goes low at the first clock edge where /IORQ is low, /M1 is high and A7-A5 match the switch. It goes high again at the first clock edge after the cycle ends, which is after the strobe has finished.
+2. `/FPU_DS`, the data strobe, which also drives the FPU's /AS. It starts two clock edges after chip select and ends when /RD or /WR does.
+3. `R/W`. It goes high when a read strobe starts and low when a write strobe starts, and holds its state in between.
+4. `/WAIT`. It's pulled low from chip select until the FPU answers on /DSACK0. The output is open drain, and it's only enabled while `FPU_SENSE` is low.
 
-The GAL's clock is the RCBus CLOCK (pin 21, the Z180's PHI). Timing was checked by simulation against the FPU data sheet for ATF22V10C speed grades -7 and -10 (`hardware/gal/timing-sim.py`); use one of those, not -15 or slower.
+With no FPU fitted, RN2 pulls `FPU_SENSE` high and the card never drives /WAIT, so the Z180 finishes the cycle and reads a floating bus. If an FPU is fitted but doesn't respond, remove the JP2 shunt. There's no timeout in the GAL because the FPU can delay /DSACK0 during normal operand transfers and the manual sets no limit on how long (10.5).
+
+The GAL's clock is the RCBus CLOCK (pin 21, the Z180's PHI). I simulated the timing against the FPU data sheet with `hardware/gal/timing-sim.py`. The -7 and -10 speed grades pass. The -15 doesn't.
 
 ## 2. GAL program
 
-Source `hardware/gal/rcbusfpu.pld`, compiled with galette to `hardware/gal/rcbusfpu.jed`, the file the T56 programmer writes into the chip. Pin list: `hardware/gal/rcbusfpu.pin`. To rebuild after a change: `galette rcbusfpu.pld` in that folder.
+The source is `hardware/gal/rcbusfpu.pld`, and the file to burn is `rcbusfpu.jed` in the same folder. If you change the source, run `galette rcbusfpu.pld` there to rebuild it. The pinout is in `rcbusfpu.pin`.
 
 ## 3. Address switch (SW1)
 
-Three switches compare A5, A6, A7. ON = that address bit must be 0, OFF = 1. The card answers to 32 ports from the base.
+The three switches are compared with A5, A6 and A7. ON means the address bit must be 0 and OFF means it must be 1. The card uses 32 ports from the base address.
 
 | Base | Ports | SW1-1 (A5) | SW1-2 (A6) | SW1-3 (A7) | Note |
 |---|---|---|---|---|---|
 | $00 | $00-$1F | ON | ON | ON | |
 | $20 | $20-$3F | OFF | ON | ON | |
-| **$40** | **$40-$5F** | **ON** | **OFF** | **ON** | **default; turn the RomWBW floppy probe off** |
+| $40 | $40-$5F | ON | OFF | ON | default; turn off the RomWBW floppy probe |
 | $60 | $60-$7F | OFF | OFF | ON | |
 | $80 | $80-$9F | ON | ON | OFF | |
 | $A0 | $A0-$BF | OFF | ON | OFF | |
@@ -36,20 +38,24 @@ Three switches compare A5, A6, A7. ON = that address bit must be 0, OFF = 1. The
 
 ## 4. Jumpers
 
-- **JP1, FPU clock source** (2x3 header and one shunt, fitted across a row). Row 1-2: the card's oscillator Y1 through R1 (default). Row 3-4: parking, connects nothing. Row 5-6: the RCBus CLOCK, so the FPU runs in step with the Z180 (fallback). 18.432 MHz is inside both grades' ranges, but only just for the faster part: a 25 MHz FPU runs 12.5-25 MHz, a 33 MHz FPU runs 16.7-33.33 MHz (User's Manual 12.5). A 33 MHz part also wants clock rise and fall under 3 ns against 4 ns for a 25 MHz part (User's Manual 12.5, measured 0.8 V to 2.0 V), so check the edge at J2 pin 8 before trusting R1's value.
-- **R1, clock series resistor**: 20 ohm between Y1's output and JP1 pin 1. Damps ringing on the clock line. Measured good on the first board, 2026-12-21: 25.000 MHz, clean 0 to 5 V, 2 ns edges 0.8 V to 2.0 V, no ringing. The earlier value of 33 ohm was a round number, never measured.
-- **JP2, /WAIT link** (2-pin header with a shunt). Fit the shunt for normal use; remove it to disconnect the card from bus /WAIT if it ever conflicts with another card.
+JP1 selects the FPU clock. It's a 2x3 header with one shunt fitted across a row. Pins 1-2 use the card's oscillator, Y1, through R1, and that's the default. Pins 5-6 use the RCBus clock. Pins 3-4 connect nothing and are there to park the shunt.
 
-## 5. Bring-up and spare connections
+A 25 MHz FPU can run from 12.5 to 25 MHz and a 33 MHz part from 16.7 to 33.33 MHz, so an 18.432 MHz bus clock suits either (User's Manual 12.5). The 33 MHz part needs clock edges under 3 ns, where the 25 MHz part allows 4 ns, measured from 0.8 V to 2.0 V. You can check the edges at J2 pin 8.
 
-- **J2, test header** (2x5): the signals to watch on a scope or logic analyzer, with grounds beside them.
-- **TP1, TP2, test pads**: the GAL's two internal timing stages (TP1 = S3, TP2 = S2), for seeing the strobe delay.
-- **J3, spare header** (2x4): the GAL's two unused pins (each with a 10k pull-up in RN2), plus bus /MREQ and A4, +5V and GND. Pin 3 is not connected. A logic fix that needs another signal is then a GAL reprogram and a wire.
-- **Prototype area**: a grid of plain 0.1-inch holes with a +5V strip and a GND strip, next to J3.
+R1 is a 20 ohm series resistor between Y1 and JP1 pin 1 to damp ringing on the clock line. With it fitted, the first board measured 25.000 MHz with 2 ns edges and no ringing. The schematic still says 33 ohm.
 
-## 6. Every pin, part by part (wiring checklist)
+JP2 connects the card to bus /WAIT. Leave the shunt fitted unless the card is conflicting with another one or the FPU isn't responding.
 
-Same net name = same wire label. NC = leave unconnected.
+## 5. Test points and spare connections
+
+- J2 is a 2x5 header with the main signals for a scope or logic analyzer.
+- TP1 and TP2 are the GAL's two delay stages, S3 and S2.
+- J3 is a 2x4 header with the GAL's two unused pins, bus /MREQ and A4, +5V and GND. If a logic fix needs another signal, you can wire it here and reprogram the GAL. Pin 3 isn't connected.
+- There's a small prototype area beside J3, with strips for +5V and GND.
+
+## 6. Pin lists
+
+NC means not connected.
 
 ### U2 ATF22V10C (symbol `rcbus-fpu:ATF22V10C`, in a DIP-24 socket)
 
@@ -172,7 +178,7 @@ Fit only one shunt.
 | 7 | GND |
 | 8 | GND |
 
-### U1 MC68882 control pins (data, address and power pins are in `docs/pin-mapping.md`)
+### U1 MC68882 control pins (data, address and power pins are in [pin-mapping.md](pin-mapping.md))
 
 | Pin | Signal | Net |
 |---|---|---|

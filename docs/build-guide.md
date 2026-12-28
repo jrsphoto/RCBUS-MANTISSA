@@ -1,105 +1,95 @@
 # Build guide
 
-> **Do not order boards yet.** The current PCB layout has an error and is being fixed. See the [README](../README.md).
+> Don't order boards yet. The PCB layout has an error that I'm still fixing. The [README](../README.md) has the details.
 
-## Before you start
+You need an RCBus system with an 80-pin backplane that carries `/WAIT` on pin 65. I've only run the card on my own machine, which has an SC722 Z180 board at 18.432 MHz on an SC709 backplane.
 
-You need:
-
-- an RCBus system with an **80-pin** backplane that carries `/WAIT` on pin 65. The card has been run on one machine: an SC722 Z180 board at 18.432 MHz on an SC709 backplane
-- a way to program a GAL. An XGecu T56 with `minipro` was used here
-- a multimeter. An oscilloscope or logic analyser helps if something goes wrong
+You also need something that can program a GAL (I used an XGecu T56 with `minipro`) and a multimeter. A scope or logic analyzer helps if something goes wrong.
 
 ## Parts
 
-The full list with footprints is `hardware/fabrication/bom.csv`. The ones worth care:
+The complete list with footprints is `hardware/fabrication/bom.csv`. A few of the parts need some care:
 
-| Part | Buy | Why |
+| Part | What to buy | Notes |
 |---|---|---|
-| U1 | MC68882FN25A, or FN33A, in a PLCC-68 through-hole socket | do not clock it faster than its rating |
-| U2 | **ATF22V10C-7**, narrow DIP-24, in a socket | the -10 passes with less margin; the -15 is too slow; the QZ version is slower too |
-| Y1 | 25 MHz 5 V oscillator, half-size can | pin 4 ground, 5 output, 8 power. Check your part's data sheet for pin 1, which is left open on this board |
-| R1 | 20 ohm | cleans up the clock signal |
+| U1 | MC68882FN25A or FN33A, with a PLCC-68 through-hole socket | don't clock it faster than its rating |
+| U2 | ATF22V10C-7, narrow DIP-24, with a socket | a -10 passes with less margin; the -15 and the low-power QZ version are too slow |
+| Y1 | 25 MHz 5 V oscillator, half-size can | pin 4 is ground, 5 is output, 8 is power. Pin 1 is left open on this board, so check the data sheet to see that your part allows it |
+| R1 | 20 ohm | series resistor on the clock line |
 
-An MC68881 should work from the documents but has not been tried.
+An MC68881 ought to work, but I haven't tried one.
 
-## 1. Program the GAL
+## Program the GAL
 
 ```
 cd hardware/gal
 minipro -p "ATF22V10C(UES)" -w rcbusfpu.jed
 ```
 
-Pick `ATF22V10C(UES)`, not plain `ATF22V10C`, which leaves out part of the file. The corrected program's fuse checksum is `7AA8`. If yours says `7B2C` you have the old faulty one.
+Use the `ATF22V10C(UES)` entry. The one called plain `ATF22V10C` leaves out the last part of the file. The fuse checksum should be `7AA8`. An older version with checksum `7B2C` has a bug that stops writes from working.
 
-## 2. Free the ports in RomWBW
+## Free the ports in RomWBW
 
-At startup the standard RomWBW ROM looks for a floppy controller at `$48`, `$50`, `$51` and `$58`. Those are inside this card's range at `$40`. If you have no floppy card, add this line to your RomWBW configuration file and rebuild the ROM:
+At startup, the RomWBW build for this Z180 board looks for a floppy controller at `$48`, `$50`, `$51` and `$58`, which overlaps the card at `$40`. If you don't have a floppy controller, add this to your RomWBW configuration file and rebuild the ROM:
 
 ```
 FDENABLE	.SET	FALSE
 ```
 
-If you do have a floppy card, set the FPU card to another address instead.
+If you do have one, move the FPU card to another address.
 
-## 3. Set the switches and jumpers
+## Switches and jumpers
 
-SW1 sets the base address. ON means 0.
+SW1 sets the base address. ON means the address bit is 0.
 
 | Base | 1 (A5) | 2 (A6) | 3 (A7) |
 |---|---|---|---|
 | `$00` | ON | ON | ON |
 | `$20` | OFF | ON | ON |
-| **`$40`** | **ON** | **OFF** | **ON** |
+| `$40` (default) | ON | OFF | ON |
 | `$60` | OFF | OFF | ON |
 | `$80` | ON | ON | OFF |
 | `$A0` | OFF | ON | OFF |
 
-`$C0` and `$E0` can be set but not used on a Z180, which keeps its own registers there. `$A0` is where Xosera normally lives. The software here expects `$40` unless you tell it otherwise.
+`$A0` is Xosera's usual address. You can set `$C0` and `$E0` too, but a Z180 uses those ports for its own registers.
 
-| Jumper | Normal | Other |
-|---|---|---|
-| JP1, FPU clock | shunt on pins 1-2: the card's oscillator | 5-6: the bus clock |
-| JP2, `/WAIT` | shunt fitted | removed: the card cannot hold the bus |
+Fit the JP1 shunt across pins 1 and 2 to use the card's oscillator. Pins 5 and 6 select the bus clock. Fit the JP2 shunt as well, or the card can't hold `/WAIT`.
 
-## 4. First power-up, both sockets empty
+## First power-up
 
-1. Turn the power off and fit the card with no FPU and no GAL.
-2. Turn it on. Check for +5V at each FPU power pin (10, 16, 17, 27, 43, 52, 53, 61) and at GAL pin 24.
-3. If you have a scope, look at J2 pin 8. You want a clean 25 MHz square wave.
+Leave both sockets empty the first time.
 
-## 5. Add the GAL
+1. With the power off, plug in the card.
+2. Turn it on and check for +5V at FPU socket pins 10, 16, 17, 27, 43, 52, 53 and 61, and at GAL pin 24.
+3. If you have a scope, look at J2 pin 8. It should be a clean 25 MHz square wave.
 
-1. Power off, fit the GAL, fit the JP2 shunt, power on. The machine should start normally.
-2. From the RomWBW monitor, read port `$40`. The read should return, not hang. If it hangs, check the resistor on the SENSE line before going further.
+## Add the GAL
 
-## 6. Add the FPU
+Turn the power off, fit the GAL and the JP2 shunt, and turn it back on. The machine should boot normally.
 
-1. Power off. Fit the FPU with its pin 1 mark matching the socket. Power on.
-2. Read ports `$40`, `$41` and `$45` from the monitor:
+Then read port `$40` from the RomWBW monitor. You'll get garbage, which is fine. If the machine hangs, stop and check the pull-up resistor on the SENSE line before you fit the FPU.
 
-| Port | Should read |
+## Add the FPU
+
+With the power off, line up pin 1 on the chip with the mark on the socket and press it in. Power up and read these ports from the monitor:
+
+| Port | Value |
 |---|---|
 | `$40` | `08` |
 | `$41` | `02` |
-| `$45` | `38` for an MC68882 (an MC68881 says `18`) |
+| `$45` | `38` on an MC68882, `18` on an MC68881 |
 
-`08 02` is the chip saying it is idle and ready.
+`08 02` is the chip's idle response.
 
-**If the machine will not start with the FPU fitted**, remove the JP2 shunt and try again. If it starts then, suspect the GAL program: check its checksum.
+If the machine won't boot with the FPU fitted, take off the JP2 shunt and try again. If it boots that way, check the GAL's checksum first.
 
-## 7. Run the full test
+## Run the full test
 
 ```
 cd software/diagnostics
 ./build.sh
 ```
 
-This makes `build/fpu_diag.bin`. It prints nothing itself; it returns its answer in the processor's registers, so run it from the monitor. Load it at `0100` and run it from there.
+That makes `build/fpu_diag.bin`. It doesn't print anything and leaves its result in the registers, so load it at `0100` from the monitor and run it there.
 
-| Registers afterwards | Means |
-|---|---|
-| A = `00`, E = `02`, B = `80`, C = `00` | all 28 tests passed |
-| A = anything else | a test failed. `./build.sh` lists what each value of A means |
-
-The first board gave the pass result four times out of four.
+A pass is A = `00`, E = `02`, B = `80`, C = `00`, meaning all 28 tests were fine. If A is anything else, look it up in `software/diagnostics/build.sh`, which has a description for each code.

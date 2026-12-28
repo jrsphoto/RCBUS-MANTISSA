@@ -1,6 +1,6 @@
-# FPU bus timing - what the 68882 requires of its strobes
+# FPU bus timing
 
-From the MC68882 data sheet, AC Electrical Specifications, Read and Write Cycles (`the MC68882 data sheet`, page 39; M68000 Family Reference Manual page 5-134). All values are minimums in nanoseconds. Use the column for the FPU's speed grade; the board plans a 25 MHz part.
+These are the read and write limits from the AC Electrical Specifications in the MC68882 data sheet (page 5-134 of the M68000 Family Reference Manual). They're all minimums, in nanoseconds. Use the column for your FPU's speed grade.
 
 | Num | Requirement | 25 MHz | 33.33 MHz |
 |---|---|---|---|
@@ -18,9 +18,8 @@ From the MC68882 data sheet, AC Electrical Specifications, Read and Write Cycles
 | 11 | /AS negated before R/W changes | 5 | 5 |
 | 11A | /DS negated before R/W changes | 5 | 5 |
 
-What this means for the glue logic:
+At the start of a write, /DS can't go low until 35 ns after the address is valid, 25 ns after R/W goes low and 20 ns after /CS. The Z180 changes all of these at nearly the same time, so the GAL has to delay /DS.
 
-- At the start of a write, /DS must come at least 35 ns after the address, 25 ns after R/W goes low and 20 ns after /CS. So /DS cannot simply follow /WR: it must be delayed.
-- At the end of every cycle, /DS must end at least 5 ns before R/W, /CS or the address changes.
-- Rev C (`docs/glue-logic.md`, decision D11) meets every line, checked by `hardware/gal/timing-sim.py`.
-- The other half of the analysis is the Z180's own bus timing at 18.432 MHz: which clock edges /IORQ, /RD, /WR and the address change on, and how long the Z180 needs read data held. The simulation uses edges measured on the first board where they were captured and marks the rest as estimates.
+At the end of a cycle, /DS has to go high at least 5 ns before R/W, /CS or the address changes.
+
+`hardware/gal/timing-sim.py` checks the GAL design against this table. It uses edge times measured on the first board where I had them, and estimates for the rest, which are marked in the source. [glue-logic.md](glue-logic.md) describes the logic.

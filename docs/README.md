@@ -1,23 +1,20 @@
 # Documentation
 
-**Start with these**
+If you're building a card, go to the [build guide](build-guide.md). If you already have one and want to write software for it, start with the [programming guide](programming.md), then [writing fast code](writing-fast-code.md). [How it works](how-it-works.md) explains the hardware.
 
-- [How it works](how-it-works.md): the card from the bus to the chip, with diagrams
-- [Build guide](build-guide.md): parts, assembly, first power-up, testing
-- [Programming guide](programming.md): using the card from C and assembly
-- [Writing fast code](writing-fast-code.md): what to put on the card and what to leave in software
+The rest is reference material:
 
-**Reference**
+| Page | Contents |
+|---|---|
+| [glue-logic.md](glue-logic.md) | GAL, switches, jumpers and headers, with a pin list for each part |
+| [pin-mapping.md](pin-mapping.md) | FPU and RCBus pins |
+| [bus-timing.md](bus-timing.md) | the FPU's setup and hold times |
+| [io-map.md](io-map.md) | I/O ports for the FPU and for Xosera |
+| [fpu-protocol.md](fpu-protocol.md) | commands, responses and operand transfers |
+| [performance.md](performance.md) | measurements |
+| [design-decisions.md](design-decisions.md) | why the card and software are built this way |
+| [known-issues.md](known-issues.md) | unfinished work, plus some traps |
 
-- [Glue logic](glue-logic.md): the GAL, switches, jumpers, headers, and every pin of every part
-- [Pin mapping](pin-mapping.md): FPU and RCBus pins
-- [Bus timing](bus-timing.md): what the FPU asks of its control signals
-- [I/O map](io-map.md): every port, for the FPU and for Xosera
-- [FPU protocol](fpu-protocol.md): how commands and numbers get to the chip and back
-- [Performance](performance.md): the measurements
-- [Design decisions](design-decisions.md): why things are the way they are
-- [Known issues](known-issues.md): what is not finished or not proven
+Comments in the code use labels like D11, F8 and H10. D numbers are in design-decisions.md and the others are in known-issues.md.
 
-Labels such as D11, F8 or H10 in the code point into the last two.
-
-**Motorola documents worth having**, neither of which is copied here: the *MC68881/MC68882 Floating-Point Coprocessor User's Manual* (MC68881UM) and the MC68882 technical data sheet. Section numbers quoted in these pages are from the User's Manual.
+You'll also want two Motorola documents that I can't include here: the *MC68881/MC68882 Floating-Point Coprocessor User's Manual* (MC68881UM) and the MC68882 data sheet. Section numbers in these pages refer to the User's Manual.

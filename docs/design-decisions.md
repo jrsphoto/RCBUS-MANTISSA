@@ -1,41 +1,73 @@
 # Design decisions
 
-Why the card and its software are the way they are. The labels are the ones used in code comments.
+The numbers match the labels in the code comments. A few are missing because later decisions replaced them.
 
 ## Hardware
 
-**D8. An 80-pin card, so it can use `/WAIT`.** The FPU and the Z180 run on separate clocks. `/WAIT` lets the FPU hold the Z180 until each byte is ready, so transfers are right whatever the timing. A 40-pin card would have to rely on fixed delays being long enough, and faults from marginal timing are very hard to find.
+### D8: 80-pin connector
 
-**D10. One GAL for all the logic.** An earlier design used four 74HCT chips. The FPU needs its strobe delayed and shaped against the clock, which takes flip-flops, and a GAL has them. It is one chip in place of four, and the timing can be corrected by reprogramming it. The cost is that builders need a GAL programmer.
+The FPU and the Z180 run from separate clocks, so the FPU needs a way to hold the Z180 until it's ready. `/WAIT` does that, and on RCBus it's on pin 65, which a 40-pin card doesn't have. A 40-pin version would depend on a fixed number of wait states always being enough, and I didn't want to go looking for marginal timing faults.
 
-**D11. 32 ports, eight base addresses, read/write remembered in the GAL.** An earlier plan took read/write from an address line and used 64 ports. With the GAL that is not needed. This entry covers the timing in [how-it-works.md](how-it-works.md).
+### D10: a GAL for the glue logic
 
-**D12. An empty socket must not hang the machine.** The GAL holds `/WAIT` only when the FPU's SENSE pin shows a chip is present. A timeout was considered and rejected: the FPU makes the processor wait on purpose during normal transfers, with no stated limit, so a timeout would sometimes cut in and return wrong data. That is worse than stopping.
+The first design used four 74HCT chips. It couldn't meet the FPU's timing, because the strobe has to be delayed by clocked logic. A GAL has the flip-flops for that and can be reprogrammed if the timing is wrong. The downside is that you need a programmer to build the card.
+
+### D11: 32 ports with a latched R/W
+
+An earlier version took R/W from an address line and used up 64 ports. Latching it in the GAL cut that to 32 and left room for eight base addresses. The timing is explained in [how-it-works.md](how-it-works.md).
+
+### D12: SENSE controls /WAIT
+
+If the FPU socket is empty, nothing ever answers, and a card that simply held `/WAIT` would lock up the machine. The GAL only drives `/WAIT` when the SENSE pin shows there's a chip fitted.
+
+I also considered a timeout. The FPU deliberately delays its answer during some normal transfers, though, and the manual gives no upper limit, so a timeout could cut off a good transfer and return bad data.
 
 ## Driver
 
-**D1. A library, not part of the ROM.** Calls into RomWBW's HBIOS switch memory banks, which suits disks. FPU operations are short and there are many of them, and the call would cost more than the work.
+### D1: a library instead of a ROM driver
 
-**D3. Built around keeping numbers in the chip.** Moving numbers costs more than calculating. So the driver offers operations between the chip's own registers, not only complete "add these two" calls.
+RomWBW drivers are called through HBIOS, which switches memory banks on each call. The switching would take longer than most FPU operations. The driver is linked into each program and goes straight to the ports.
 
-**D4. A fast path for ordinary commands.** `FPU_SEQ_RR` knows what the chip will answer and checks for just that. Anything unexpected falls back to the full, careful version. 120 T-states a command in the simulator against 334.
+### D3: register operations
 
-**D5. The base address is set at run time.** `FPU_SET_BASE` rewrites the port number inside each instruction once, so nothing is slower afterwards. The driver must therefore be in RAM.
+Moving numbers takes longer than calculating with them. The driver has entry points for working directly on FP0 to FP7, so a loop can keep its values in the chip.
 
-**D13. Look before writing.** `FPU_INIT` reads the chip's state first and sends an abort only if something is unfinished. The MC68881 accepts an abort at any time. For the MC68882 Motorola calls it undefined.
+### D4: a fast path
 
-**D14. A lock, not long interrupt blackouts.** Interrupts are off only while the bytes of one number move. A one-byte lock stops two parts of a program using the chip at once.
+`FPU_SEQ_RR` checks for the one response it expects and falls back to the full decoder for anything else. In the simulator that's 120 T-states per command, down from 334.
 
-## C library
+### D5: base address set at run time
 
-**D2. A z88dk math backend.** Ordinary C `float` and `double` code compiles straight to calls that use the card. No compiler changes.
+`FPU_SET_BASE` patches the port number into each I/O instruction, so there's no cost afterwards. It does mean the driver has to run from RAM.
 
-**D15. 32-bit first.** Single precision is a format the chip and the compiler share, so nothing needs converting.
+### D13: read before aborting
 
-**D16. `double` is stored in Microsoft format.** z88dk's compiler has no IEEE 64-bit mode; its only 64-bit format is Microsoft's, MBF64. The compiler writes constants that way and passes arguments that way, so memory has to hold it. The library converts on the way to the chip and back. The chip's format holds three bits fewer, so the last three bits of an MBF64 value are dropped.
+`FPU_INIT` reads the Response register first and only sends an abort if there's an unfinished operation. An MC68881 accepts an abort at any time, but on an MC68882 the result is undefined unless an operation is open.
+
+### D14: a lock
+
+Interrupts are disabled only while the bytes of an operand are being moved. A one-byte lock covers the rest of the operation, which could otherwise keep interrupts off for up to 71 ms.
+
+## C libraries
+
+### D2: a z88dk math backend
+
+C code using `float` or `double` compiles to calls into the library, with no changes to the compiler.
+
+### D15: 32-bit came first
+
+The compiler and the FPU both use IEEE single precision, so no conversion is needed.
+
+### D16: doubles are stored as MBF64
+
+The only 64-bit format in z88dk's sccz80 compiler is Microsoft's MBF64. The compiler writes constants and passes arguments in that format, so the library has to keep values in it and convert them on the way to and from the FPU. MBF64 has three more mantissa bits than an IEEE double, and those are dropped.
 
 ## Demos
 
-**D7. Compared with software floating point, not fixed point.** Hand-tuned fixed point is a different thing, and for a shallow Mandelbrot it competes well with the card.
+### D7: compared with software floating point
 
-**D17. The deep zoom draws coarse first.** A whole recognisable picture appears in about a sixtieth of the time and then sharpens. No point is computed twice.
+A hand-tuned fixed-point Mandelbrot can keep up with the card at low zoom, but that would be comparing two different kinds of arithmetic.
+
+### D17: the deep zoom draws coarse first
+
+You get a complete rough picture in about a sixtieth of the total time, and later passes fill in the detail. Points from the earlier passes are reused.

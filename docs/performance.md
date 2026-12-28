@@ -1,10 +1,10 @@
 # Performance
 
-Everything here was measured on the first board unless it says simulated: Z180 at 18.432 MHz, FPU at 25 MHz, timed with the Xosera card's 0.1 ms timer. Software means z88dk's `math32`.
+I measured these on the first board, with the Z180 at 18.432 MHz and the FPU at 25 MHz, using the 0.1 ms timer on the Xosera card. The software figures are for z88dk's `math32`. Anything simulated is marked.
 
-## One operation from C, 32-bit
+## 32-bit operations from C
 
-| | Software | This card | |
+| | Software | Card | |
 |---|---:|---:|---|
 | add | 30.7 us | 182.9 us | 6.0x slower |
 | multiply | 63.7 us | 183.0 us | 2.9x slower |
@@ -21,41 +21,39 @@ Everything here was measured on the first board unless it says simulated: Z180 a
              sqrt    |####                                 137 us
 ```
 
-The card costs about the same whatever you ask, because nearly all of it is moving numbers. The chip itself does an add in about 2 us.
+The card's times are all close together because most of each one is spent moving numbers over the bus. The add itself takes the chip about 2 us.
 
-## One operation from C, 64-bit (simulated)
+## 64-bit operations from C (simulated)
 
 | | |
 |---|---:|
 | add, subtract, multiply, divide | 394 us |
 | comparison | 306 us |
-| square root, cosine and the rest | 280 us |
+| square root, cosine and similar | 280 us |
 
-Real figures will be higher, since the simulator charges nothing for the chip's own time. More than half of an add is converting between the compiler's number format and the chip's. There is nothing to compare with: z88dk has no 64-bit software float that works on CP/M.
+The simulator doesn't count the chip's own execution time, so expect the real figures to be higher. More than half the time for an add goes on converting between the compiler's number format and the chip's. I have no software figure for comparison because z88dk doesn't have a 64-bit float library that works on CP/M.
 
-## Whole programs
+## Demos
 
-| | Software | This card | |
+| | Software | Card | |
 |---|---:|---:|---|
-| Clifford attractor, arithmetic only | 190 points/s | 2,061 points/s | 10.8x |
+| Clifford attractor, without plotting | 190 points/s | 2,061 points/s | 10.8x |
 | Mandelbrot, 320x240, 60 iterations | 682.3 s | 300.5 s | 2.27x |
-| Mandelbrot, 78x30 in text | 21.82 s | 9.29 s | 2.35x |
+| Mandelbrot, 78x30 text | 21.82 s | 9.29 s | 2.35x |
 | Rotating solid, 80 faces | 2.50 frames/s | 5.38 frames/s | 2.2x |
 
-The demos' `results.md` files have the detail.
-
-**Why they differ so much.** Every command costs roughly 18 to 20 us to deliver, whether it is an add or a cosine. An add buys almost nothing for that; a cosine buys a great deal.
+It takes around 18 to 20 us to get a command to the chip, whichever command it is. The attractor does four sines and cosines per point, so it gets a lot of work out of each command. The Mandelbrot loop is all adds and multiplies and gains much less. Each demo's `results.md` goes into more detail.
 
 ## Deep zoom
 
-The Mandelbrot at about two million times magnification, 320x240, 500 iterations, card only:
+These are times for one frame of the Mandelbrot at about two million times magnification, 320x240 with a limit of 500 iterations, on the card:
 
-| | A frame |
+| | Time per frame |
 |---|---:|
 | first version | about 2 h 20 min |
-| a better choice of view | 31 min |
-| boundary tracing added | **13 min 8 s** |
+| different view | 31 min |
+| with boundary tracing | 13 min 8 s |
 
 ## Accuracy
 
-The chip works in 80 bits throughout. On the Mandelbrot it did 1,308,048 iterations where a desktop calculation at the same precision predicts 1,308,035. So answers will not match software float exactly, and the card's are the closer ones.
+The chip calculates in 80-bit precision, so its results won't match software float exactly. As a check, I compared the iteration count for the 320x240 Mandelbrot with a desktop calculation at the same precision. The board did 1,308,048 and the desktop predicted 1,308,035.

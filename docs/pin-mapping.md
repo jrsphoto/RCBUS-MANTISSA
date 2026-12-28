@@ -1,10 +1,10 @@
-# Pin mapping - MC68882 PLCC-68 and RCBus-80 connections (rev C, 2026-12-11)
+# Pin mapping (rev C)
 
-Rev C: the FPU's control pins go to the GAL (U2) instead of 74HCT gates; data, address and power pins are unchanged from rev B. `docs/glue-logic.md` section 6 lists every pin of every other part.
+Connections for the MC68882 in its PLCC-68 package and for the RCBus connector. The pin lists for the other parts are in section 6 of [glue-logic.md](glue-logic.md).
 
 ## A. MC68882 (U1), 8-bit peripheral mode
 
-Pin numbers verified 2026-12-11 against the 68-lead PLCC pin-assignment figure in the Motorola MC68882 technical data (page 45 of `the MC68882 data sheet`, M68000 Family Reference Manual page 5-140). Pin 1 is the centre of the edge marked with the dot; numbers run counter-clockwise viewed from the top.
+The pin numbers come from the 68-lead PLCC figure in the Motorola data sheet (page 5-140 of the M68000 Family Reference Manual). Pin 1 is in the center of the edge marked with a dot, and the numbers run counter-clockwise seen from the top.
 
 | U1 pin | Signal | Connects to |
 |---|---|---|
@@ -33,9 +33,9 @@ Pin numbers verified 2026-12-11 against the 68-lead PLCC pin-assignment figure i
 
 Decoupling: one 100 nF capacitor as close as possible to each VCC group: pin 10, pins 16+17, pin 27, pin 43, pins 52+53, pin 61 (six capacitors).
 
-Each RCBus data line connects to four U1 pins, one per byte lane (User's Manual 11.1.3). That is required, not optional.
+Each RCBus data line connects to four U1 pins, one per byte lane (User's Manual 11.1.3). The manual requires this in 8-bit mode.
 
-The same data connections grouped by RCBus line, for labelling in the schematic (label every pin in a row with that row's name):
+Here are the same connections grouped by RCBus line:
 
 | Net label | J15 pin | U1 pins (FPU signal) |
 |---|---|---|

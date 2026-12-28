@@ -1,8 +1,6 @@
 # How it works
 
-## The idea
-
-The MC68882 is a maths chip designed to work beside a 68020. Motorola also gave it a mode where any processor can use it as an ordinary peripheral on an 8-bit bus. This card uses that mode. The Z180 sees 32 I/O ports.
+Motorola designed the MC68882 to work beside a 68020, but gave it a second mode where any processor can treat it as a peripheral on an 8-bit bus. This card uses that mode, and the Z180 sees the chip as 32 I/O ports.
 
 ```
    RCBus (80 pins)                       MANTISSA card
@@ -22,11 +20,11 @@ The MC68882 is a maths chip designed to work beside a 68020. Motorola also gave 
                       SW1 base address     25 MHz oscillator
 ```
 
-There are three jobs to do: decide when the Z180 is talking to this card, give the FPU its control signals in the order it needs, and make the Z180 wait until the FPU is ready. One GAL does all three.
+All the logic between the two is in the GAL.
 
-## 1. Deciding when the card is being addressed
+## Address decoding
 
-The card answers to 32 ports. The Z180's address lines split like this:
+The low five address lines go straight to the FPU and pick one of its registers. The GAL compares the top three with the switches on SW1:
 
 ```
   A7  A6  A5 | A4  A3  A2  A1  A0
@@ -35,17 +33,17 @@ The card answers to 32 ports. The Z180's address lines split like this:
   (the GAL)  | (straight to the FPU)
 ```
 
-The GAL compares A7, A6 and A5 with the three switches on SW1. With the switches at `0 1 0` the card answers to `$40` to `$5F`.
+With the switches set to `0 1 0`, the card answers from `$40` to `$5F`.
 
-It also wants `/IORQ` low, which means this is an I/O access and not memory, and `/M1` high, which rules out the Z180 acknowledging an interrupt. When everything matches, it turns on `/FPU_CS` at the next clock edge.
+The GAL also checks that `/IORQ` is low, so memory accesses are ignored, and that `/M1` is high, because the Z180 pulls both low when it acknowledges an interrupt. If everything matches, `/FPU_CS` goes low on the next clock edge.
 
-The result on the first board: `$40` and `$5F` select the card; `$20`, `$3F` and `$60` do not.
+I checked this on the first board with a logic analyzer. Reading `$40` or `$5F` selected the card. Reading `$20`, `$3F` or `$60` didn't.
 
-## 2. Giving the FPU its signals in the right order
+## The strobe
 
-The Z180 has separate read and write signals that go active at about the same moment as everything else. The FPU was designed for a different style of bus. It wants a read/write signal that settles first and a data strobe that comes afterwards, and on a write it needs at least 35 ns between the address and the strobe.
+The Z180 has separate read and write lines, and they change at about the same time as everything else in the cycle. The FPU expects a 68000-style bus, where R/W settles first and a data strobe follows. For a write it wants the address stable for at least 35 ns before that strobe.
 
-So the GAL delays the strobe with two flip-flops, S2 and S3, each one Z180 clock (54 ns) long:
+Two flip-flops in the GAL, S2 and S3, supply the delay. Each adds one Z180 clock, which is 54 ns at 18.432 MHz.
 
 ```
   a write, as measured on the first board
@@ -56,51 +54,50 @@ So the GAL delays the strobe with two flip-flops, S2 and S3, each one Z180 clock
   S2       ________|~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~|_____   one clock later
   S3       _______________|~~~~~~~~~~~~~~~~~~~~~~~~|_____   another clock
   /FPU_DS  ~~~~~~~~~~~~~~~|________________________|~~~~~   strobe to the FPU
-  /DSACK0  ~~~~~~~~~~~~~~~~|_____________________________   FPU: "got it"
+  /DSACK0  ~~~~~~~~~~~~~~~~|_____________________________   FPU acknowledges
 ```
 
-(`~` is high, `_` is low. Not to scale, and the endings of S2 and S3 were not measured.)
+(`~` is high, `_` is low. It isn't to scale, and I didn't measure where S2 and S3 end.)
 
-Two details matter at the end of the cycle:
+The FPU also wants its strobe to finish before anything else changes. `/FPU_DS` therefore ends as soon as the Z180's strobe does, while `/FPU_CS` holds on until the next clock edge. R/W is latched and only changes when a new read or write starts.
 
-- `/FPU_DS` ends the moment the Z180's own strobe ends, but `/FPU_CS` stays on until the next clock edge. The FPU needs its strobe to finish first.
-- `R/W` is remembered. It changes only when a read or a write starts, never when one ends.
+[bus-timing.md](bus-timing.md) lists the limits, and `hardware/gal/timing-sim.py` checks the design against them for each GAL speed grade. A -7 or -10 part passes. A -15 is too slow.
 
-These rules come from the FPU's data sheet and are tabled in [bus-timing.md](bus-timing.md). `hardware/gal/timing-sim.py` checks them for each GAL speed grade. Use a `-7` or a `-10`; a `-15` is too slow.
+## /WAIT
 
-## 3. Making the Z180 wait
+The FPU runs on its own 25 MHz clock and pulls `/DSACK0` low when it has finished with a byte. The GAL holds `/WAIT` low until that happens, which stretches the Z180's I/O cycle for as long as the FPU needs.
 
-The FPU has its own 25 MHz clock and takes as long as it takes. It says it is done by pulling `/DSACK0` low. Until then the GAL holds the bus `/WAIT` line low and the Z180 pauses in the middle of its access. No timing has to be guessed.
+With no FPU in the socket, `/DSACK0` would never arrive and the Z180 would wait forever. To avoid that, the GAL watches the FPU's SENSE pin, which is tied to ground inside the chip. A pull-up resistor takes the line high when the socket is empty, and the GAL then leaves `/WAIT` alone. A read returns garbage, but it does return, and the driver recognizes it as a missing FPU.
 
-That raises a question: what if there is no FPU in the socket? `/DSACK0` would never come and the machine would stop dead. So the GAL also watches the FPU's SENSE pin, which is connected to ground inside the chip. A resistor pulls the line high when the socket is empty, and the GAL then never touches `/WAIT`. The read finishes and returns nonsense, which software can recognise.
-
-This does not cover an FPU that is fitted but not answering. For that there is JP2: pull its shunt and the card cannot reach `/WAIT` at all.
+SENSE can't help if there's a chip in the socket that doesn't respond. Pull the JP2 shunt in that case, which disconnects the card from `/WAIT` completely.
 
 ## The GAL equations
 
-In `hardware/gal/rcbusfpu.pld`. In words:
+The source is `hardware/gal/rcbusfpu.pld`.
 
-| Output | Means |
+| Output | Behavior |
 |---|---|
 | `NCS` | set on a clock edge when `/IORQ`, `/M1` and the switches match |
-| `S2`, `S3` | the two delay steps |
-| `NDS` | the FPU's strobe: S3, and the Z180's read or write still active |
-| `RW` | high once a read starts, low once a write starts, otherwise unchanged |
-| `NWAIT` | pulled low while selected, not yet acknowledged, and an FPU is present |
+| `S2`, `S3` | the two delay stages |
+| `NDS` | the FPU's strobe, active while S3 is set and the Z180 is still reading or writing |
+| `RW` | goes high when a read starts and low when a write starts |
+| `NWAIT` | pulled low while the card is selected and unacknowledged, if SENSE says an FPU is there |
 
-**A trap if you edit them.** `NCS` is declared inverted. Inside other equations `NCS` therefore means "selected" and `/NCS` means "not selected", the opposite of how it reads. The first GAL had this wrong: reads worked by luck, writes never reached the chip, and the machine froze at boot once an FPU was fitted.
+Be careful with `NCS` if you edit these. It's declared inverted, so in the other equations `NCS` means selected and `/NCS` means not selected. I got this backwards the first time. Reads happened to work, no write ever reached the chip, and the machine froze at boot as soon as an FPU was fitted.
 
 ## The data bus
 
-The FPU has 32 data pins. In 8-bit mode Motorola requires them to be joined in four groups, so each bus line goes to four FPU pins. D0, for example, goes to the FPU's D0, D8, D16 and D24. [pin-mapping.md](pin-mapping.md) has the full list.
+The FPU has 32 data pins. In 8-bit mode they have to be tied together in four groups of eight, so each bus line drives four pins: D0 on the bus goes to D0, D8, D16 and D24 on the chip. The full list is in [pin-mapping.md](pin-mapping.md).
 
-## Talking to the chip
+## Sending a command
 
-The 32 ports are the FPU's interface registers. To do a sum, a program:
+Here's what happens when a program adds a double from memory to FP0:
 
-1. reads the **Response** register until the chip is free
-2. writes a 16-bit **Command**, for example "load a double and add it to FP0"
-3. reads **Response** again; the chip asks for 8 bytes
-4. writes them to the **Operand** ports, most significant byte first
+1. It reads the Response register until the chip is free.
+2. It writes a 16-bit command word to the Command register.
+3. It reads Response again, and the chip asks for 8 bytes.
+4. It writes the 8 bytes to the Operand ports, most significant first.
 
-Reading an answer back is the same with the bytes going the other way. The driver does all of this. Commands that only involve the chip's own eight registers skip steps 3 and 4, which is why they are so much cheaper. [fpu-protocol.md](fpu-protocol.md) has the details.
+Reading a result works the same way with the bytes going in the other direction. An operation between two of the chip's own registers skips the last two steps, so it's a lot cheaper.
+
+The driver takes care of this. If you want the details, they're in [fpu-protocol.md](fpu-protocol.md).

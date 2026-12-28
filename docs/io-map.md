@@ -1,6 +1,8 @@
-# Z180 I/O port map for the MC68882 CIRs
+# I/O map
 
-Rev C (decision D11): 32 ports from the base set by SW1; default and the author's machine $40. Each register is read and written at the same port, base + offset. The FPU's own A4..A0 select the register.
+## MANTISSA
+
+The card uses 32 ports from the base address set on SW1, which is normally $40.
 
 | Offset | CIR register | Port at base $40 | Access | Use |
 |---|---|---|---|---|
@@ -18,23 +20,13 @@ Rev C (decision D11): 32 ports from the base set by SW1; default and the author'
 | $18-$1B | Instruction address | $58-$5B | write | program counter, when a primitive has PC set; see `docs/fpu-protocol.md` section E |
 | $1C-$1F | Operand address | $5C-$5F | - | not implemented by the FPCP; reads return all ones |
 
-Other bases: add the offset to the base in `docs/glue-logic.md`, section 3. Protocol details: `docs/fpu-protocol.md`.
+The switch settings are in section 3 of [glue-logic.md](glue-logic.md), and [fpu-protocol.md](fpu-protocol.md) explains how the registers are used.
 
 ## Xosera video card
 
-32 ports from the base set by jumper J4; default and the author's machine $A0.
-Sixteen 16-bit registers, each a pair of ports. On the RCBus carrier board
-address line A0 drives the card's byte select and A1 to A4 its register
-number, so register `n` is at base + 2n and base + 2n + 1.
+Xosera uses 32 ports from the base address set by jumper J4, normally $A0. There are sixteen 16-bit registers, and register `n` is at base + 2n and base + 2n + 1.
 
-**The even port is the high byte, and writing the odd port is what commits
-the access.** That is the 68000 convention Xosera was built around, and the
-carrier board does nothing to change it. For `XM_DATA` the even byte goes
-into a latch inside the card and the odd byte write is when VRAM is
-actually written, so the two bytes must go out in that order and must not
-be split by anything else that touches the card. Confirmed on 2026-12-23
-from `rtl/reg_interface.sv`, `rtl/bus_interface.sv` and
-`XOSERA_RCBUS.kicad_sch` in the Xosera sources; this closed X1.
+The even port is the high byte. Write it first, because the access happens when you write the odd port. With `XM_DATA`, the card holds the even byte in a latch and writes VRAM when the odd byte arrives, so don't let anything else touch the card between the two. This comes from `rtl/reg_interface.sv`, `rtl/bus_interface.sv` and `XOSERA_RCBUS.kicad_sch` in the Xosera sources.
 
 | Register | Name | Ports at base $A0 | Use |
 |---|---|---|---|
@@ -55,27 +47,21 @@ from `rtl/reg_interface.sv`, `rtl/bus_interface.sv` and
 | 14 | `XM_UART` | $BC, $BD | the UPduino's USB serial, if the bitstream has it |
 | 15 | `XM_FEATURE` | $BE, $BF | read only; feature bits |
 
-The driver is `software/xosera/xosera.z80`, which moves to
-any of the eight bases J4 can select.
+The library in `software/xosera/xosera.z80` works at any of the eight addresses J4 can select.
 
 ## Xosera XR address space
 
-The sixteen ports above are the whole of Xosera's I/O footprint. Everything
-else on the card lives in a separate 16-bit address space, the XR space,
-reached by writing an address to `XM_WR_XADDR` or `XM_RD_XADDR` and then the
-data through `XM_XDATA`. These are not Z80 port numbers.
+Everything else on the card is in a separate 16-bit address space called XR. To reach it, write an address to `XM_WR_XADDR` or `XM_RD_XADDR` and then use `XM_XDATA` for the data. The addresses below aren't Z80 port numbers.
 
-Taken from the card's own `xosera_m68k_defs.h` and `rtl/xosera_pkg.sv`, not
-inferred. `software/xosera/xosera.z80` mirrors these as
-equates; this table is the home.
+They come from `xosera_m68k_defs.h` and `rtl/xosera_pkg.sv` in the Xosera sources, and `software/xosera/xosera.z80` has the same values.
 
 | XR address | Name | Use |
 |---|---|---|
-| `$0000` | `XR_VID_CTRL` | border colour, and bit 15 swaps which palette each playfield reads |
+| `$0000` | `XR_VID_CTRL` | border color, and bit 15 swaps which palette each playfield reads |
 | `$0001` | `XR_COPP_CTRL` | copper enable |
 | `$0004` | `XR_VID_LEFT` | left edge of the display window |
 | `$0005` | `XR_VID_RIGHT` | right edge, plus one |
-| `$0010` | `XR_PA_GFX_CTRL` | playfield A: colourbase, blank, bitmap, bpp, repeats |
+| `$0010` | `XR_PA_GFX_CTRL` | playfield A: colorbase, blank, bitmap, bpp, repeats |
 | `$0011` | `XR_PA_TILE_CTRL` | playfield A: tile base, where tiles and tilemap live, tile height |
 | `$0012` | `XR_PA_DISP_ADDR` | playfield A: VRAM word the display starts at |
 | `$0013` | `XR_PA_LINE_LEN` | playfield A: VRAM words a display row |
@@ -88,7 +74,7 @@ equates; this table is the home.
 | `$8200` to `$82FF` | `XR_POINTER_ADDR` | hardware pointer |
 | `$C000` to `$C5FF` | `XR_COPPER_ADDR` | copper program |
 
-### GFX_CTRL, the word that picks a video mode
+### GFX_CTRL
 
 | Bits | Field | |
 |---|---|---|
@@ -97,34 +83,29 @@ equates; this table is the home.
 | 4-5 | bits a pixel | 0 is 1, 1 is 4, 2 is 8 |
 | 6 | bitmap | clear means tiled |
 | 7 | blank | |
-| 8-15 | colourbase | exclusive-ORed into the colour index before lookup |
+| 8-15 | colorbase | exclusive-ORed into the color index before lookup |
 
-### The 1-bpp tile word, which is what text mode writes
+### Text mode
 
-One VRAM word per character, from `rtl/xosera_pkg.sv`:
+Each character is one word of VRAM (`rtl/xosera_pkg.sv`):
 
 | Bits | |
 |---|---|
 | 0-7 | glyph index, 256 of them |
-| 8-11 | foreground colour, palette entries 0-15 |
-| 12-15 | background colour |
+| 8-11 | foreground color, palette entries 0-15 |
+| 12-15 | background color |
 
-### How playfield B gets on top
+### Playfield B over playfield A
 
-Each palette entry carries four bits of alpha above its twelve of colour. The
-alpha in palette **A** picks how the alpha in palette **B** is used; `00xx`
-means blend A with B using B's alpha. The card powers up with every palette A
-alpha at 0 and every palette B alpha at `$F` except entry 0, which is 0. So B
-appears over A, and A shows through wherever B's index is 0.
+Each palette entry has four bits of alpha as well as twelve bits of color. The alpha in palette A selects how the alpha in palette B is used, and `00xx` blends A with B using B's alpha.
 
-**A demo that writes palette A entries with a high alpha hides the overlay**,
-and nothing reports it.
+At power-up, every alpha in palette A is 0. In palette B they're all `$F` except entry 0, which is 0. Playfield B therefore covers A wherever its color index isn't 0.
 
-### What the console keeps in the card's memory
+If you write palette A entries with a high alpha, the overlay disappears without any error.
 
-The card's memory is 65,536 words, and the console is already using some of
-it. Read off the board on 2026-12-27 and confirmed against RomWBW's
-`Source/HBIOS/xosera.asm`:
+### Memory used by the console
+
+The card has 65,536 words of memory and the RomWBW console uses some of it. I read these addresses from my own card and checked them against `Source/HBIOS/xosera.asm` in RomWBW.
 
 | words | what |
 |---|---|
@@ -132,63 +113,36 @@ it. Read off the board on 2026-12-27 and confirmed against RomWBW's
 | 60,000 to 63,179 | the demos' own overlay, `XO_TEXT_VRAM` |
 | 64,512 to 65,535 | the 8x8 font the driver copies up for its 80x60 build |
 
-The 8x16 font the 80x30 build uses is **not** here: it stays in tile memory,
-a separate address space. `PB_TILE_CTRL` reads `$400F`, and that `$4000` is
-an address in tile memory, not in the card's memory.
+The 8x16 font for the 80x30 console is in tile memory, so it isn't in this table.
 
-The driver blanks playfield A and puts the text on playfield B, so the text
-map is the only thing of the console's that a demo can land on. It is enough:
-a demo that drew from word 0 wrote over the console's screen, and putting the
-display registers back afterwards did not bring it back, because what was
-lost was the memory and not the settings. The console then returned reading
-picture as characters, character code from one pixel and colour from the
-next, which on screen is a field of evenly spaced coloured bars. Scrolling
-does not mend it, because the driver scrolls by moving rows rather than
-rewriting them.
+If a program draws over the console's text map, the text is lost and you'll see colored bars after it exits. Restoring the display registers doesn't fix that, and neither does scrolling.
 
-So **a demo's picture starts at `XO_DRAW_BASE`, word 4,800**, which clears the
-text map in both of the driver's builds, 80x30 and 80x60. A full-size picture
-is 50,880 words and runs to 55,679, clear of the overlay above it. Test 35 of
-the Xosera library's suite checks this and states the console's requirement
-as its own number, because a test that compares the library against its own
-constant passes whatever that constant says, including 0.
+Start your picture at `XO_DRAW_BASE`, word 4,800, to leave room for the text map in either the 80x30 or the 80x60 console. A full-size picture takes 50,880 words and ends at 55,679, below the overlay.
 
-`./build.sh fix` in `software/xosera/` builds `XOFIX.COM`, which puts
-a ruined text map back to spaces on a machine that ran the older demos.
+To clean up a console that's already been overwritten, run `./build.sh fix` in `software/xosera` and use the `XOFIX.COM` it makes.
 
 ## Xosera blitter and pixel addressing
 
-Both are build-time options in the gateware. The author's card, read from
-XM_FEATURE on 2026-12-26, answers **$0470**:
+These are build-time options in Xosera, so not every card has them. Mine reads $0470 from XM_FEATURE:
 
 | bits | field | value | |
 |---|---|---:|---|
 | 0-3 | MONRES | 0 | 640x480 |
 | 4 | COPP | 1 | copper present |
-| 5 | BLIT | 1 | **blitter present** |
+| 5 | BLIT | 1 | blitter present |
 | 6 | PF_B | 1 | playfield B present |
 | 7 | UART | 0 | no UART |
 | 8-11 | AUDCHAN | 4 | four audio channels |
 
-Pixel addressing has **no feature bit**, so the only way to know is to use
-it and read the result back. Confirmed working on this card by
-`software/xosera/test/blitprobe.z80`.
+There's no feature bit for pixel addressing. To find out whether a card has it, use it and read back the result, as `software/xosera/test/blitprobe.z80` does. It works on mine.
 
 ### Pixel addressing
 
-Set up by loading XM_PIXEL_X with the buffer's base word address and
-XM_PIXEL_Y with the row width in words, then writing the HIGH byte of
-XM_SYS_CTRL, which is what latches them. Bits 9 and 8 of SYS_CTRL are the
-mask options: bit 8 selects an 8-bit pixel mask, bit 9 suppresses the mask
-entirely.
+To set it up, write the buffer's base word address to XM_PIXEL_X and the row width in words to XM_PIXEL_Y, then write the high byte of XM_SYS_CTRL to latch them. In SYS_CTRL, bit 8 selects an 8-bit pixel mask and bit 9 turns the mask off.
 
-Afterwards, writing XM_PIXEL_X then XM_PIXEL_Y sets XM_WR_ADDR and the
-nibble write mask. The card computes `base + y * width + (x >> 2)`. The
-shift is always by 2, so these are 4bpp coordinates; at 8bpp the caller
-doubles x.
+After that, writing x to XM_PIXEL_X and y to XM_PIXEL_Y sets XM_WR_ADDR and the nibble write mask. The card calculates `base + y * width + (x >> 2)`, which assumes 4 bits per pixel. In an 8-bit mode, double x first.
 
-Within a word, pixels run from the high nibble to the low one, left to
-right:
+The leftmost pixel is in the high nibble:
 
 | x mod 4 | nibble | bits |
 |---:|---:|---|
@@ -210,26 +164,17 @@ right:
 | $46 | BLIT_DST_D | destination address |
 | $47 | BLIT_SHIFT | bits 15-12 first word nibble mask, 11-8 last word nibble mask, 1-0 right shift in nibbles |
 | $48 | BLIT_LINES | lines minus 1 |
-| $49 | BLIT_WORDS | words a line minus 1. **Writing this starts the blit.** |
+| $49 | BLIT_WORDS | words a line minus 1. Writing this starts the blit. |
 
-Each word written is `D = (S AND NOT ANDC) XOR XOR`, under the first or last
-word's nibble mask and the transparency test. Taken from
-`rtl/blitter_slim.sv`, not guessed.
+Each word written is `D = (S AND NOT andc) XOR xor`, where `andc` and `xor` are the constants above. The nibble masks and the transparency test are applied after that. This comes from `rtl/blitter_slim.sv`.
 
-### The two status bits are not the same question
+### Waiting for the blitter
 
-SYS_CTRL bit 14 (BLIT_FULL) and bit 13 (BLIT_BUSY) clear at different times,
-and treating them as one thing costs you the far end of every blit.
+SYS_CTRL has two status bits for the blitter, and they clear at different times.
 
 | | means | wait on it to |
 |---|---|---|
 | bit 14, FULL | the one-deep queue will take another operation | queue more work |
 | bit 13, BUSY | the blitter has written its last word | read back what it drew |
 
-FULL clears as soon as the blitter takes the operation off the queue, with
-every word of it still to write. The hardware probe's first run waited on
-FULL and then read the buffer: the first word was right and the last word
-was untouched. Waiting on BUSY instead, the same probe on the same card
-reads $5555 at both ends. On screen the fault is invisible, because by the
-time you look the blit is long finished. It only shows when a program reads
-back what it drew.
+FULL clears when the blitter takes an operation off the queue, before it has written anything. If you're going to read back what it drew, wait for BUSY. My first test program waited for FULL and found the last word hadn't been written yet.
