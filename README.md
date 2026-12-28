@@ -4,6 +4,10 @@ A floating-point card for 80-pin RCBus systems, built around the Motorola MC6888
 
 > **Don't order boards from these files yet.** The PCB layout has an error in it. I'm partway through swapping two resistor packs (RN1 and RN2) for a single one, and right now the board has shorts and missing connections. The Gerbers in `hardware/fabrication` came from an earlier layout and don't match the KiCad files. I'll take this note out when it's fixed.
 
+![3D view of the MANTISSA card](images/card-3d.png)
+
+*3D view from KiCad, showing the new layout with the single resistor pack.*
+
 <!-- PHOTO: assembled card, whole board, goes here (images/card.jpg) -->
 
 The 68882 was designed as the math coprocessor for the 68020 and 68030, but it also has a mode that lets it sit on an 8-bit bus as a peripheral. That's how it's used here. A GAL handles the address decoding and bus timing, and the Z180 talks to the chip through 32 I/O ports, normally `$40` to `$5F`. A [DIP switch](https://github.com/jrsphoto/RCBUS-MANTISSA/blob/main/docs/build-guide.md#switches-and-jumpers) moves the address if necessary.
