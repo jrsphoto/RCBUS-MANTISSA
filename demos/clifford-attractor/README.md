@@ -1,30 +1,30 @@
 # Clifford attractor
 
-A cloud of 200,000 points, each found from the last:
+This plots 200,000 points, calculating each one from the one before:
 
 ```
 x' = sin(a*y) + c*cos(a*x)
 y' = sin(b*x) + d*cos(b*y)
 ```
 
-Four sines and cosines a point make this the kind of work the card is best at: **10.8x faster than software**, 2,061 points a second against 190. Full figures are in [results.md](results.md).
+With four sines and cosines per point, it suits the FPU better than the other demos. The card calculates 2,061 points per second and software float manages 190, which makes the card 10.8 times faster. There's more in [results.md](results.md).
 
 ## Programs
 
 | Command | Makes | |
 |---|---|---|
-| `./build.sh` | `CLIFFPU.COM` | on the card, with the picture |
-| `./build.sh sw` | `CLIFSW.COM` | software float, arithmetic only, no picture |
-| `./build.sh noplot` | `CLIFNP.COM` | on the card without the picture, for a fair comparison with the software one |
+| `./build.sh` | `CLIFFPU.COM` | uses the card and draws the picture |
+| `./build.sh sw` | `CLIFSW.COM` | software float, with no picture |
+| `./build.sh noplot` | `CLIFNP.COM` | uses the card with no picture, to compare with `CLIFSW.COM` |
 
-`one`, `sim` and `cover` are checks that run in the simulator.
+The `one`, `sim` and `cover` options run checks in the simulator.
 
-## How the card's version works
+## Register use
 
-| Register | Holds |
+| Register | Contents |
 |---|---|
 | FP0, FP1 | x, y |
 | FP2 to FP5 | a, b, c, d |
-| FP6, FP7 | working space |
+| FP6, FP7 | working values |
 
-Both new values need the old x and y, which is one more register than there is. Working out the new y first and setting it aside frees y's own register as a third working one. Nothing is written back to memory except two 16-bit screen coordinates a point.
+The new x and the new y both depend on the old x and y, and two working registers aren't enough to calculate them directly. The program works out the new y first and saves it, which frees the register holding the old y. The only values stored to memory are the two 16-bit screen coordinates for each point.

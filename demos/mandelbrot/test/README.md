@@ -1,23 +1,13 @@
-# What one Mandelbrot step costs
+# Timing one Mandelbrot step
 
-Two programs, both meant for the board. The simulator will run them, but its
-model of the MC68882 charges nothing for the chip's own time, so a card
-figure from it is about 1.7x optimistic. See F12 in the open issues.
+These two programs measure how long one iteration takes. Run them on the real board. The simulator will run them too, but it leaves out the chip's execution time and makes the card look about 1.7 times faster than it is.
 
-| File | What it answers |
+| File | Measures |
 |---|---|
-| `step_bench.asm` + `step_bench.c` | the card's cost a step, three ways of driving the chip, with the chip reinitialised before each |
-| `sw_compare.asm` + `sw_compare.c` | the card against software 32-bit float, and where the card's time goes |
-| `points.h` | five points that stay inside the set past 25,000 steps |
+| `step_bench.asm`, `step_bench.c` | the time per step with three ways of driving the chip |
+| `sw_compare.asm`, `sw_compare.c` | the card against 32-bit software float, and where the card's time goes |
+| `points.h` | five points that stay inside the set for more than 25,000 steps |
 
-Two things to keep in mind when adding to these.
+Use the points in `points.h` for any timing loop. If a point escapes, z goes to infinity, and the chip handles infinity faster than ordinary numbers.
 
-**A point that escapes makes the card look faster than it is.** Once z is
-infinity the chip answers quickly, so a timing loop has to use a point that
-stays inside the set. `points.h` says which do and why.
-
-**A test that leaves the chip mid-dialogue poisons every test after it.**
-`step_bench` prices the bus by reading and writing the control registers
-outside the protocol, and that is why those two runs come last and call
-`cl_start` afterwards. An earlier version had them in the middle, and the
-loop that followed reported every point escaping on its first step.
+`step_bench` also times the bus by reading and writing control registers outside the normal protocol. That leaves the chip in a bad state, so those two tests run last and call `cl_start` afterwards. When I had them in the middle, the next test reported every point escaping on its first step.

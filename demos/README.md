@@ -1,8 +1,8 @@
 # Demos
 
-All three draw on a Xosera video card at port `$A0`, with the FPU at `$40`. Each has a version for the card and a version in software float, so the two can be compared.
+The demos need a Xosera video card at port `$A0` and the FPU at `$40`. There's a version of each one that uses software float, for comparison.
 
-| Demo | Build for the card | Build in software | Measured |
+| Demo | With the card | Software float | Speedup |
 |---|---|---|---|
 | [Mandelbrot](mandelbrot/README.md) | `./build.sh` makes `MANDFPU.COM` | `./build.sh swgfx` makes `MANDSW.COM` | 2.27x |
 | [Clifford attractor](clifford-attractor/README.md) | `./build.sh` makes `CLIFFPU.COM` | `./build.sh sw` makes `CLIFSW.COM` | 10.8x |
@@ -10,8 +10,8 @@ All three draw on a Xosera video card at port `$A0`, with the FPU at `$40`. Each
 
 <!-- PHOTOS: one of each demo on screen goes here (images/) -->
 
-**Escape** stops any of them, puts the screen back and prints the figures so far.
+Press Escape to stop a demo. It restores the console and prints its timings up to that point.
 
-## Printing from a program that runs for a long time
+## Printing from long-running programs
 
-Use BDOS function 6 for anything a long run prints. Functions 2 and 9 check the keyboard while they print and end the program without a word if they see a Ctrl-C. That looks exactly like a crash in your own code. Function 6 with E = `$FF` also reads a key without waiting, which is how the demos offer Escape.
+BDOS functions 2 and 9 check the keyboard while they print, and they'll end your program without a message if they see a Ctrl-C. I lost two attractor runs that way and thought the program was crashing. The demos use function 6, which doesn't do that. With E = `$FF`, it also reads a key without waiting, so they use it to check for Escape.

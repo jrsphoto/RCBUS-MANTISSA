@@ -1,28 +1,25 @@
 # Hardware
 
-> **The current PCB layout has an error. Do not order boards yet.** RN1 and RN2 are being merged into one resistor pack and the change is not finished: KiCad's design rule check reports shorts and missing connections around it.
+> **Don't order boards yet.** I'm partway through merging RN1 and RN2 into one resistor pack. Until that's finished, the layout has shorts and missing connections.
 
 | | |
 |---|---|
-| `kicad/` | the KiCad 10 project. Open `rcbus-fpu.kicad_pro` |
-| `schematic.pdf` | the schematic as it is in `kicad/` now, unfinished change included |
-| `gal/` | `rcbusfpu.pld` is the source, `rcbusfpu.jed` the file to burn, `timing-sim.py` the timing check |
-| `fabrication/` | Gerbers, parts list and part positions. See the note below |
+| `kicad/` | KiCad 10 project. Open `rcbus-fpu.kicad_pro` |
+| `schematic.pdf` | the current schematic, including the unfinished resistor change |
+| `gal/` | GAL source (`rcbusfpu.pld`), the file to burn (`rcbusfpu.jed`) and a timing check |
+| `fabrication/` | Gerbers, parts list and part positions |
 
-## The fabrication files
+## Fabrication files
 
-These were exported on 2026-12-12, from the layout the first working board was made from. They are older than the files in `kicad/`:
+The files in `fabrication/` were exported on 2026-12-12 and match the first working board. The layout in `kicad/` has changed since. The Gerbers still have RN1 and RN2 as separate 5-pin packs, and they don't include a later rerouting of the bus clock and D1 traces. I'll export a new set when the layout is fixed.
 
-- they have the two separate 5-pin resistor packs, RN1 and RN2
-- they do not have a later rerouting of the bus clock and D1 traces
+The pin tables in [glue-logic.md](../docs/glue-logic.md) also describe the first board.
 
-They will be exported again once the layout is fixed. The pin tables in [../docs/glue-logic.md](../docs/glue-logic.md) describe the first board, with both packs.
+Use the parts list for R1, which is 20 ohms. The schematic still says 33.
 
-The parts list says 20 ohm for R1. The schematic still says 33 ohm. 20 is what is fitted and measured good.
+## Board details
 
-## The board
-
-Four layers, 101.65 x 53.39 mm, ground on the top, bottom and first inner layer, +5V on the second inner layer. All through-hole parts.
+The board is 101.65 x 53.39 mm with four layers. The top, bottom and first inner layer have ground fills, and the second inner layer is +5V. All the parts are through-hole.
 
 ## Rebuilding the GAL file
 
@@ -32,12 +29,12 @@ galette rcbusfpu.pld
 python3 timing-sim.py
 ```
 
-`timing-sim.py` prints failures for the old, faulty equations and for the slow `-15` part on purpose. The lines to read are `ATF22V10C-7` and `-10` under "the corrected source"; each should end in `ok`.
+`timing-sim.py` also tests the old faulty equations and the slow -15 part, so you'll see some failures. Look for `ATF22V10C-7` and `-10` under "the corrected source". Both should end in `ok`.
 
-## Licence
+## License
 
 Copyright (c) 2026 John Scherer. This folder is licensed under the CERN Open Hardware Licence Version 2, Permissive (CERN-OHL-P v2); see [LICENSE](LICENSE). It is provided without warranty of any kind, including satisfactory quality and fitness for a particular purpose.
 
 Source location: https://github.com/jrsphoto/RCBUS-MANTISSA
 
-The MC68882 socket footprint is a copy from the KiCad libraries, which are under CC-BY-SA 4.0 with an exception for use in designs.
+The MC68882 socket footprint is copied from the KiCad libraries, which are under CC-BY-SA 4.0 with an exception for use in designs.

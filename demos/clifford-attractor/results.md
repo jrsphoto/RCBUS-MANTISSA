@@ -1,91 +1,43 @@
-# clifford-attractor - results
+# Clifford attractor results
 
-All measured on the board on 2026-12-26, against the Xosera timer. Parameters
-a = -1.4, b = 1.6, c = 1.0, d = 0.7, started from x = y = 0.
+I measured these on the board on 2026-12-26 with the Xosera timer. The parameters were a = -1.4, b = 1.6, c = 1.0 and d = 0.7, starting from x = y = 0.
 
-## Points per second
+## Speed
 
-| | points | time | per point | points a second |
+| | Points | Time | Per point | Points per second |
 |---|---:|---:|---:|---:|
-| software float, arithmetic only | 4,000 | 20.99 s | 5,249 us | 190 |
-| MC68882, arithmetic only | 200,000 | 97.05 s | 485 us | 2,061 |
-| MC68882, with the density plot | 200,000 | 123.46 s | 617 us | 1,620 |
+| software float, no plotting | 4,000 | 20.99 s | 5,249 us | 190 |
+| MC68882, no plotting | 200,000 | 97.05 s | 485 us | 2,061 |
+| MC68882, with plotting | 200,000 | 123.46 s | 617 us | 1,620 |
 
-**The card is 10.8x faster on the arithmetic.** The two arithmetic figures are
-of the same thing: the software path does not plot, so the card's path was
-built with its plotting compiled out as well (`./build.sh noplot`). Comparing
-a version that draws against one that does not would have flattered the card.
-
-The software count is smaller because 200,000 points at that speed is 17
-minutes. Points a second is a rate, so the counts do not have to match.
+The card is 10.8 times faster at the calculation. The software version doesn't plot anything, so I compared it with a build of the card's version that doesn't either (`./build.sh noplot`). I ran fewer points in software because 200,000 would have taken 17 minutes.
 
 ## Where the time goes
 
-Software, per point, from the per-operation figures measured earlier in
-`docs/performance.md`:
+This is what the software version should take per point, using the times in [performance.md](../../docs/performance.md):
 
 | | |
 |---|---:|
-| 4 transcendentals at 1,131 us | 4,524 us |
+| 4 sines and cosines at 1,131 us | 4,524 us |
 | 4 multiplies at 63.7 us | 255 us |
 | 2 adds at 30.7 us | 61 us |
 | predicted | 4,840 us |
 | measured | 5,249 us |
 
-The remaining 409 us is the C loop and the calls into the float library,
-which is fair: the comparison is against C written the way anyone would
-write it, because the FPU path is hand assembly only so that the recurrence
-can stay in FP0 to FP7, which no compiler calling convention will do.
+The other 409 us is the C loop and function calls.
 
-The card, per point: 22 command words and 2 transfers in 485 us, so about
-20 us each. That is the protocol, not the chip. The four transcendentals
-themselves are roughly 17 us each on silicon, about 70 us of the 485.
+The card's version sends 22 commands and makes 2 transfers per point. At 485 us, that's about 20 us each. The chip spends roughly 70 us of that on the sines and cosines, and most of the rest is the time it takes to get commands across the 8-bit bus. I'd originally guessed the card would be 20 to 30 times faster, before I knew how much each command cost.
 
-**This is why it is 10.8x and not the 20 to 30x the spec guessed at.** The
-chip is 7.9x faster than software on a single cosine and the recurrence never
-leaves its registers, but every one of the 22 command words still costs a
-fixed toll to get across the 8-bit bus. The arithmetic is nearly free; the
-talking is not.
+## Plotting
 
-## The density plot costs 132 us a point
+Plotting adds 132 us per point, or 21 percent of the run. The picture is too big for the Z180's program memory, so each point means reading a pixel from video memory and writing it back. Xosera can calculate pixel addresses itself, which might speed this up, but the library doesn't use that yet.
 
-617 us with plotting against 485 us without. That is the read-modify-write of
-one pixel through video memory: the density buffer cannot live in Z180 RAM,
-since 320 x 240 bytes is more than the whole TPA, so each hit is a read and a
-write through the card's separate read and write addresses.
+## Bugs along the way
 
-It is 21 percent of the run, which is worth knowing but not worth fixing
-here. Xosera has pixel-address registers that would do the addressing on the
-card; the library does not use them yet.
+The first picture had a regular grid of blocks in it. My scaling code dropped the low bits of the coordinates, so 119 of the 320 columns and 69 of the 240 rows could never be drawn. `./build.sh cover` now runs the real routine over every possible input and counts the rows and columns that come out.
 
-## What had to be got right
+The next one was almost all the same shade of blue. Most pixels only get hit about seven times, and on a linear color scale that's right at the bottom. It uses a logarithmic scale now.
 
-The picture was wrong three times before it was right, and none of the faults
-were in the arithmetic.
+One two-minute run reported 4.5 seconds. The Xosera timer wraps every 6.55 seconds, and the program was only reading it at the start and end.
 
-**A regular grid of blocks.** The pixel mapping multiplied by a fraction, and
-to avoid needing 24 bits it halved the value as it went and added the pieces
-up. That throws away the input's low bits before they can contribute: 401
-input values collapsed to 201 outputs, so 119 of the 320 columns and 69 of
-the 240 rows could never be drawn, at even spacings. `./build.sh cover` now
-runs the real routine over every input it can be given and counts the
-columns and rows that come out. A model of the routine would not have caught
-it, because a model written to match the code agrees with the code whether
-the code is right or wrong.
-
-**One flat shade of blue.** 200,000 points over roughly 30,000 pixels
-averages about seven hits each, and a linear colour ramp puts that in its
-first three percent. The ramp is logarithmic now.
-
-**A time of 4.5 seconds for a run that took two minutes.** The Xosera timer
-is 16 bits of 0.1 ms and rolls over every 6.55 seconds. The comment above
-the code said to time each batch separately for exactly that reason, and the
-code took one difference across the whole run.
-
-**And two runs that stopped partway with no message**, at 74,000 and 65,000
-points. Not the FPU, not the attractor, not the card: CP/M's print-string
-call polls the keyboard as it prints and aborts the program on a Ctrl-C,
-warm-booting silently. A two-minute run printing 200 progress dots gives it
-200 chances to decide the run is over. Output goes through the direct console
-call now, which does no polling, and the run completes. See
-`README.md`.
+Two runs also stopped partway through with no message, at 74,000 and 65,000 points. That was CP/M checking for Ctrl-C while it printed the progress dots. The [demos page](../README.md) explains how to avoid it.

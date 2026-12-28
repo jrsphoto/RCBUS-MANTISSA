@@ -1,23 +1,25 @@
 # Simulator
 
-A copy of z88dk's `ticks` Z180 simulator with two cards added: this FPU card and the Xosera video card. It runs the software here without the hardware.
+This is z88dk's `ticks` Z180 simulator with the FPU card and the Xosera video card added, so you can run the software without the hardware.
 
-## Building it
+## Building
 
-1. Download the z88dk source for the version you have installed. For 2.4 that is `z88dk-src-2.4.tgz` from the [z88dk releases page](https://github.com/z88dk/z88dk/releases/tag/v2.4).
+You'll need a C compiler, make and python3.
+
+1. Download the z88dk source that matches your installed version. For 2.4, get `z88dk-src-2.4.tgz` from the [releases page](https://github.com/z88dk/z88dk/releases/tag/v2.4).
 2. Put it in this folder.
-3. Run `./build.sh`. It needs a C compiler, make and python3.
+3. Run `./build.sh`.
 
-The result is `z88dk-ticks` in this folder. Your installed z88dk is not touched.
+This makes `z88dk-ticks` in the same folder. It doesn't change your installed copy of z88dk.
 
-## What it can and cannot tell you
+## Limits
 
-It checks the conversation with the chip strictly. A register read or written out of turn is reported as a protocol violation, so `0 protocol violation(s)` in the output means something.
+The timing is wrong for anything that uses the FPU, because the simulated chip answers instantly. Programs look 1.3 to 2 times faster than they are, so take timings on the real machine.
 
-**Do not trust its timing for the card.** The FPU model answers instantly, so programs look faster than they are, by anything from 1.3x to 2x. Time things on the real machine.
+The simulated FPU calculates with C doubles, and the real one uses 80 bits. The last digit or so can differ.
 
-Its arithmetic uses C doubles, where the chip uses 80 bits. The last digit or so can differ.
+It's strict about the FPU's bus protocol, though. If a program reads or writes a register at the wrong time, it's counted as a protocol violation, and the total is printed at the end.
 
 ## Files
 
-`mc68882.c` and `xosera.c` are the two models. `patch-mc68882.py` and `patch-xosera.py` connect them to the z88dk source. z88dk itself is not included here and has its own licence.
+`mc68882.c` and `xosera.c` simulate the two cards. `patch-mc68882.py` and `patch-xosera.py` add them to the z88dk source. z88dk has its own license and isn't included here.

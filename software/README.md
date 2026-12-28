@@ -1,20 +1,20 @@
 # Software
 
-| Folder | What it is |
+| Folder | Contents |
 |---|---|
-| `driver/` | `mc68882.z80`, the Z180 assembly driver. Everything else here uses it |
-| `mathlib/` | makes C `float` (`mc68882_f32.asm`) or `double` (`mc68882_f64.asm`) use the card |
-| `xosera/` | assembly library for the Xosera video card, used by the demos |
-| `diagnostics/` | `fpu_diag`, the test that says whether a card works |
-| `examples/hello/` | the smallest C program, meant to be copied |
+| `driver/` | `mc68882.z80`, the Z180 assembly driver that everything else uses |
+| `mathlib/` | C math libraries for `float` (`mc68882_f32.asm`) and `double` (`mc68882_f64.asm`) |
+| `xosera/` | assembly library for the Xosera video card |
+| `diagnostics/` | `fpu_diag`, which tests a card |
+| `examples/hello/` | a small C program to copy when starting your own |
 
-[../docs/programming.md](../docs/programming.md) explains how to use them.
+The [programming guide](../docs/programming.md) explains how to use them.
 
-## Building and testing
+## Building
 
-Each folder with code to build has a `build.sh`; the comment at the top of each lists what it can do. Everything it makes goes in that folder's `build/`.
+Run `build.sh` in the folder you want. The options are listed in a comment at the top of each script, and the output goes in `build/`.
 
-The tests run in the [simulator](../simulator/README.md), so build that first:
+To run the tests, build the [simulator](../simulator/README.md) first. Then, from this folder:
 
 ```
 diagnostics/build.sh sim
@@ -23,4 +23,4 @@ mathlib/build.sh sim64
 xosera/build.sh sim
 ```
 
-A few files in `mathlib/test` and `diagnostics/test` (`f32_hwbench.z80`, `f32_swbench.z80`, `respscope.z80`) are bench tools that no script builds. They were used on the real machine to take the measurements quoted in the documents.
+No script builds `f32_hwbench.z80`, `f32_swbench.z80` or `respscope.z80`. I used those on the real machine to take measurements.
