@@ -6,7 +6,7 @@ The labels match the ones in the code comments.
 
 | | |
 |---|---|
-| PCB | RN1 and RN2 are being merged into one resistor pack. The layout has shorts and missing connections until that's finished, so don't order boards |
+| PCB | The current layout passes KiCad's checks but hasn't been built yet. The [hardware page](../hardware/README.md) says how it differs from the board I tested |
 | C libraries | `pow`, `floor`, `ceil` and `printf("%f")` are missing. There are workarounds in [programming.md](programming.md) |
 | H5, H10 | Two timing margins still need checking with a scope: how early `/WAIT` arrives, and how long the address holds after the strobe. The simulated address hold is 7 to 10 ns and the FPU needs 5 |
 | H12 | Each data line drives four FPU pins, which could be up to 80 pF. It hasn't caused trouble, but I haven't looked at the edges |

@@ -1,21 +1,25 @@
 # Hardware
 
-> **Don't order boards yet.** I'm partway through merging RN1 and RN2 into one resistor pack. Until that's finished, the layout has shorts and missing connections.
-
 | | |
 |---|---|
-| `kicad/` | KiCad 10 project. Open `rcbus-fpu.kicad_pro` |
-| `schematic.pdf` | the current schematic, including the unfinished resistor change |
+| `kicad/` | KiCad 10 project, with 3D models for the two big chips. Open `rcbus-fpu.kicad_pro` |
+| `schematic.pdf` | the schematic |
 | `gal/` | GAL source (`rcbusfpu.pld`), the file to burn (`rcbusfpu.jed`) and a timing check |
 | `fabrication/` | Gerbers, parts list and part positions |
 
 ## Fabrication files
 
-The files in `fabrication/` were exported on 2026-12-12 and match the first working board. The layout in `kicad/` has changed since. The Gerbers still have RN1 and RN2 as separate 5-pin packs, and they don't include a later rerouting of the bus clock and D1 traces. I'll export a new set when the layout is fixed.
+The files in `fabrication/` were exported on 2026-12-28 and match the layout in `kicad/`. I checked it against JLCPCB's published limits for 4-layer boards. The only thing outside them is the small OSC and BUS lettering beside JP1, which is 0.7 mm tall and may print a little soft.
 
-The pin tables in [glue-logic.md](../docs/glue-logic.md) also describe the first board.
+I haven't had this layout made yet. The board I built and tested was the one before it, and these are the differences:
 
-Use the parts list for R1, which is 20 ohms. The schematic still says 33.
+- RN1 and RN2 are now one 6-pin pack, RN1
+- the spare header (J3) and the prototype area are gone
+- JP1 is a 2x2 header without the parking position, so the bus clock is now on pins 3-4
+- J2 is just holes, with no header fitted
+- the bus clock and D1 traces were rerouted
+
+If you'd rather have the layout that's been tested, its [Gerbers, parts list and positions](https://github.com/jrsphoto/RCBUS-MANTISSA/tree/4b4a879/hardware/fabrication) are in an earlier commit.
 
 ## Board details
 

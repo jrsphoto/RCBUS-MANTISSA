@@ -16,8 +16,8 @@ The pin numbers come from the 68-lead PLCC figure in the Motorola data sheet (pa
 | 46, 45, 44, 42 | D20, D21, D22, D23 | RCBus D4, D5, D6, D7 |
 | 40, 39, 38, 37 | D24, D25, D26, D27 | RCBus D0, D1, D2, D3 (lane 3, parallel) |
 | 36, 35, 34, 33 | D28, D29, D30, D31 | RCBus D4, D5, D6, D7 |
-| 4 | SENSE | `FPU_SENSE`: U2 (GAL) pin 17, J2 pin 4, pull-up RN2 pin 4 |
-| 11 | CLK | FPU_CLK (JP1 pins 2 and 6: Y1 through R1, or the bus clock) |
+| 4 | SENSE | `FPU_SENSE`: U2 (GAL) pin 17, J2 pin 4, pull-up RN1 pin 5 |
+| 11 | CLK | FPU_CLK (JP1 pins 2 and 4: Y1 through R1, or the bus clock) |
 | 13 | /RESET | RCBus /RESET (J15 pin 20) |
 | 18 | SIZE | GND (selects the 8-bit bus) |
 | 20 | /DS | `/FPU_DS` from U2 (GAL) pin 23 |
@@ -25,7 +25,7 @@ The pin numbers come from the 68-lead PLCC figure in the Motorola data sheet (pa
 | 22, 23, 24, 25, 26 | A4, A3, A2, A1, A0 | RCBus A4, A3, A2, A1, A0 (J15 pins 12-16) |
 | 28 | R/W | `FPU_RW` from U2 pin 19 |
 | 29 | /CS | `/FPU_CS` from U2 pin 22 |
-| 31 | /DSACK0 | U2 pin 13, and pull-up RN1 pin 5 |
+| 31 | /DSACK0 | U2 pin 13, and pull-up RN1 pin 6 |
 | 32 | /DSACK1 | not connected (unused in 8-bit mode) |
 | 15 | NC | not connected |
 | 10, 16, 17, 27, 43, 52, 53, 61 | VCC (8 pins) | +5V |
@@ -55,14 +55,13 @@ Here are the same connections grouped by RCBus line:
 | 9 | A7 | in | U2 pin 6 |
 | 10 | A6 | in | U2 pin 7 |
 | 11 | A5 | in | U2 pin 8 |
-| 12 | A4 | in | U1 A4, and J3 pin 5 |
+| 12 | A4 | in | U1 A4 |
 | 13-16 | A3-A0 | in | U1 A3-A0 |
 | 17, 57 | GND | power | ground |
 | 18, 58 | +5V | power | +5V |
 | 19 | /M1 | in | U2 pin 3 |
 | 20 | /RESET | in | U1 /RESET, U2 pin 14 |
-| 21 | CLOCK | in | U2 pin 1, JP1 pin 5, J2 pin 9 |
-| 23 | /MREQ | in | J3 pin 4 (spare, for future logic) |
+| 21 | CLOCK | in | U2 pin 1, JP1 pin 3, J2 pin 9 |
 | 24 | /WR | in | U2 pin 5 |
 | 25 | /RD | in | U2 pin 4 |
 | 26 | /IORQ | in | U2 pin 2 |

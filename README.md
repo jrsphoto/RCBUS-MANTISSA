@@ -2,11 +2,9 @@
 
 A floating-point card for 80-pin RCBus systems, built around the Motorola MC68882. It's meant for a Z180 running CP/M under RomWBW.
 
-> **Don't order boards from these files yet.** The PCB layout has an error in it. I'm partway through swapping two resistor packs (RN1 and RN2) for a single one, and right now the board has missing connections. The Gerbers in `hardware/fabrication` came from an earlier layout and don't match the KiCad files. I'll take this note out when it's fixed.
-
 ![3D view of the MANTISSA card](images/card-3d.png)
 
-*3D view from KiCad, showing the new layout with the single resistor pack.*
+*3D view from KiCad, showing the current layout.*
 
 <!-- PHOTO: assembled card, whole board, goes here (images/card.jpg) -->
 
@@ -40,7 +38,9 @@ There are more measurements in [performance.md](docs/performance.md), and some a
 
 ## What works so far
 
-The first board works and passes all 28 tests in `fpu_diag`. It was built from the earlier layout, before the resistor change. The driver and all three demos have been run on it.
+The first board works and passes all 28 tests in `fpu_diag`. The driver and all three demos have been run on it.
+
+The files here are for a second, simpler layout that I haven't built yet. It uses the same circuit with one resistor pack instead of two, a smaller clock jumper and no spare header. It passes KiCad's checks. The [hardware page](hardware/README.md) lists the changes.
 
 The C library still needs `pow`, `floor` and `ceil`. `printf` with `%f` doesn't link yet either, so for now you have to print scaled integers. The starter program shows how.
 

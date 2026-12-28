@@ -1,7 +1,5 @@
 # Build guide
 
-> Don't order boards yet. The PCB layout has an error that I'm still fixing. The [README](../README.md) has the details.
-
 You need an RCBus system with an 80-pin backplane that carries `/WAIT` on pin 65. I've only run the card on my own machine, which has an SC722 Z180 board at 18.432 MHz on an SC709 backplane.
 
 You also need something that can program a GAL (I used an XGecu T56 with `minipro`) and a multimeter. A scope or logic analyzer helps if something goes wrong.
@@ -16,6 +14,8 @@ The complete list with footprints is `hardware/fabrication/bom.csv`. A few of th
 | U2 | ATF22V10C-7, narrow DIP-24, with a socket | a -10 passes with less margin; the -15 and the low-power QZ version are too slow |
 | Y1 | 25 MHz 5 V oscillator, half-size can | pin 4 is ground, 5 is output, 8 is power. Pin 1 is left open on this board, so check the data sheet to see that your part allows it |
 | R1 | 20 ohm | series resistor on the clock line |
+| RN1 | 10k bussed resistor pack, 6 pins (five resistors) | pin 1 goes in the square pad |
+| J2 | nothing | test points, so leave the holes empty |
 
 An MC68881 ought to work, but I haven't tried one.
 
@@ -53,7 +53,7 @@ SW1 sets the base address. ON means the address bit is 0.
 
 `$A0` is Xosera's usual address. You can set `$C0` and `$E0` too, but a Z180 uses those ports for its own registers.
 
-Fit the JP1 shunt across pins 1 and 2 to use the card's oscillator. Pins 5 and 6 select the bus clock. Fit the JP2 shunt as well, or the card can't hold `/WAIT`.
+Fit the JP1 shunt across pins 1 and 2, marked OSC, to use the card's oscillator. Pins 3 and 4, marked BUS, select the bus clock. Fit the JP2 shunt as well, or the card can't hold `/WAIT`.
 
 ## First power-up
 

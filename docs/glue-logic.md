@@ -2,7 +2,7 @@
 
 All the glue logic is in one ATF22V10C GAL, U2. The pin lists are in section 6. For the reasons behind the design, see [bus-timing.md](bus-timing.md) and D8 to D12 in [design-decisions.md](design-decisions.md).
 
-This page describes the first board, which has two resistor packs, RN1 and RN2.
+This page describes the current board files. The first board has two resistor packs instead of one, an extra header (J3) and a third row on JP1.
 
 ## 1. What the GAL does
 
@@ -13,7 +13,7 @@ The GAL generates four signals when the Z180 accesses the FPU:
 3. `R/W`. It goes high when a read strobe starts and low when a write strobe starts, and holds its state in between.
 4. `/WAIT`. It's pulled low from chip select until the FPU answers on /DSACK0. The output is open drain, and it's only enabled while `FPU_SENSE` is low.
 
-With no FPU fitted, RN2 pulls `FPU_SENSE` high and the card never drives /WAIT, so the Z180 finishes the cycle and reads a floating bus. If an FPU is fitted but doesn't respond, remove the JP2 shunt. There's no timeout in the GAL because the FPU can delay /DSACK0 during normal operand transfers and the manual sets no limit on how long (10.5).
+With no FPU fitted, RN1 pulls `FPU_SENSE` high and the card never drives /WAIT, so the Z180 finishes the cycle and reads a floating bus. If an FPU is fitted but doesn't respond, remove the JP2 shunt. There's no timeout in the GAL because the FPU can delay /DSACK0 during normal operand transfers and the manual sets no limit on how long (10.5).
 
 The GAL's clock is the RCBus CLOCK (pin 21, the Z180's PHI). I simulated the timing against the FPU data sheet with `hardware/gal/timing-sim.py`. The -7 and -10 speed grades pass. The -15 doesn't.
 
@@ -38,20 +38,20 @@ The three switches are compared with A5, A6 and A7. ON means the address bit mus
 
 ## 4. Jumpers
 
-JP1 selects the FPU clock. It's a 2x3 header with one shunt fitted across a row. Pins 1-2 use the card's oscillator, Y1, through R1, and that's the default. Pins 5-6 use the RCBus clock. Pins 3-4 connect nothing and are there to park the shunt.
+JP1 selects the FPU clock. It's a 2x2 header with one shunt fitted across a row. Pins 1-2, marked OSC, use the card's oscillator, Y1, through R1, and that's the default. Pins 3-4, marked BUS, use the RCBus clock.
 
 A 25 MHz FPU can run from 12.5 to 25 MHz and a 33 MHz part from 16.7 to 33.33 MHz, so an 18.432 MHz bus clock suits either (User's Manual 12.5). The 33 MHz part needs clock edges under 3 ns, where the 25 MHz part allows 4 ns, measured from 0.8 V to 2.0 V. You can check the edges at J2 pin 8.
 
-R1 is a 20 ohm series resistor between Y1 and JP1 pin 1 to damp ringing on the clock line. With it fitted, the first board measured 25.000 MHz with 2 ns edges and no ringing. The schematic still says 33 ohm.
+R1 is a 20 ohm series resistor between Y1 and JP1 pin 1 to damp ringing on the clock line. With it fitted, the first board measured 25.000 MHz with 2 ns edges and no ringing.
 
 JP2 connects the card to bus /WAIT. Leave the shunt fitted unless the card is conflicting with another one or the FPU isn't responding.
 
-## 5. Test points and spare connections
+## 5. Test points
 
-- J2 is a 2x5 header with the main signals for a scope or logic analyzer.
+- J2 brings the main signals out to a 2x5 block of holes for a scope or logic analyzer. The header is left off, but you can solder one in if you want it.
 - TP1 and TP2 are the GAL's two delay stages, S3 and S2.
-- J3 is a 2x4 header with the GAL's two unused pins, bus /MREQ and A4, +5V and GND. If a logic fix needs another signal, you can wire it here and reprogram the GAL. Pin 3 isn't connected.
-- There's a small prototype area beside J3, with strips for +5V and GND.
+
+GAL pins 15 and 16 aren't used and aren't connected. The ATF22V10C keeps open pins at a valid level by itself.
 
 ## 6. Pin lists
 
@@ -75,8 +75,8 @@ NC means not connected.
 | 12 | GND | | GND |
 | 13 | I13 | /DSACK0 from FPU | /DSACK0 |
 | 14 | IO14 | /RESET (input) | /RESET |
-| 15 | IO15 | spare 1 | GAL_SP1 |
-| 16 | IO16 | spare 2 | GAL_SP2 |
+| 15 | IO15 | unused | NC |
+| 16 | IO16 | unused | NC |
 | 17 | IO17 | FPU SENSE, used as an input | FPU_SENSE |
 | 18 | IO18 | /WAIT out (open drain) | GAL_WAIT |
 | 19 | IO19 | R/W out | FPU_RW |
@@ -95,25 +95,16 @@ NC means not connected.
 | 3 | SW_A7 |
 | 4, 5, 6 | GND |
 
-### RN1 10k x4 bussed (KiCad `Device:R_Network04`)
+### RN1 10k x5 bussed, 6 pins (KiCad `Device:R_Network05`)
 
 | Pin | Net |
 |---|---|
 | 1 (common) | +5V |
-| 2 | SW_A5 |
+| 2 | SW_A7 |
 | 3 | SW_A6 |
-| 4 | SW_A7 |
-| 5 | /DSACK0 |
-
-### RN2 10k x4 bussed (KiCad `Device:R_Network04`)
-
-| Pin | Net |
-|---|---|
-| 1 (common) | +5V |
-| 2 | GAL_SP1 |
-| 3 | GAL_SP2 |
-| 4 | FPU_SENSE |
-| 5 | NC |
+| 4 | SW_A5 |
+| 5 | FPU_SENSE |
+| 6 | /DSACK0 |
 
 ### Y1 oscillator, half-size DIP-8 can (KiCad `Oscillator:CXO_DIP8`)
 
@@ -128,16 +119,15 @@ NC means not connected.
 
 | Pin | Net |
 |---|---|
-| 1 | OSC_OUT |
-| 2 | OSC_R |
+| 1 | OSC_R |
+| 2 | OSC_OUT |
 
-### JP1 clock source, 2x3 header (KiCad `Connector_Generic:Conn_02x03_Odd_Even`)
+### JP1 clock source, 2x2 header (KiCad `Connector_Generic:Conn_02x02_Odd_Even`)
 
 | Pin | Net | Pin | Net | Shunt on this row |
 |---|---|---|---|---|
-| 1 | OSC_R | 2 | FPU_CLK | oscillator (default) |
-| 3 | NC | 4 | NC | parking |
-| 5 | BUS_CLK | 6 | FPU_CLK | RCBus clock |
+| 1 | OSC_R | 2 | FPU_CLK | oscillator (default), marked OSC |
+| 3 | BUS_CLK | 4 | FPU_CLK | RCBus clock, marked BUS |
 
 Fit only one shunt.
 
@@ -148,7 +138,7 @@ Fit only one shunt.
 | 1 | GAL_WAIT |
 | 2 | /WAIT |
 
-### J2 test header 2x5 (KiCad `Connector_Generic:Conn_02x05_Odd_Even`)
+### J2 test points 2x5, no header fitted (KiCad `Connector_Generic:Conn_02x05_Odd_Even`)
 
 | Pin | Net | Pin | Net |
 |---|---|---|---|
@@ -164,19 +154,6 @@ Fit only one shunt.
 |---|---|
 | TP1 | GAL_S3 |
 | TP2 | GAL_S2 |
-
-### J3 spare header 2x4 (KiCad `Connector_Generic:Conn_02x04_Odd_Even`)
-
-| Pin | Net |
-|---|---|
-| 1 | GAL_SP1 |
-| 2 | GAL_SP2 |
-| 3 | NC |
-| 4 | /MREQ |
-| 5 | A4 |
-| 6 | +5V |
-| 7 | GND |
-| 8 | GND |
 
 ### U1 MC68882 control pins (data, address and power pins are in [pin-mapping.md](pin-mapping.md))
 
@@ -207,7 +184,6 @@ Fit only one shunt.
 | 19 | /M1 |
 | 20 | /RESET |
 | 21 | BUS_CLK |
-| 23 | /MREQ |
 | 24 | /WR |
 | 25 | /RD |
 | 26 | /IORQ |
