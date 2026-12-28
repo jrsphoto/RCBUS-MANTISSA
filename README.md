@@ -6,7 +6,7 @@ A floating-point card for 80-pin RCBus systems, built around the Motorola MC6888
 
 <!-- PHOTO: assembled card, whole board, goes here (images/card.jpg) -->
 
-The 68882 was designed as the math coprocessor for the 68020 and 68030, but it also has a mode that lets it sit on an 8-bit bus as a peripheral. That's how it's used here. A GAL handles the address decoding and bus timing, and the Z180 talks to the chip through 32 I/O ports, normally `$40` to `$5F`. A [DIP switch](https://github.com/jrsphoto/RCBUS-MANTISSA/blob/main/docs/build-guide.md#switches-and-jumpers) moves them if something else is already there.
+The 68882 was designed as the math coprocessor for the 68020 and 68030, but it also has a mode that lets it sit on an 8-bit bus as a peripheral. That's how it's used here. A GAL handles the address decoding and bus timing, and the Z180 talks to the chip through 32 I/O ports, normally `$40` to `$5F`. A [DIP switch](https://github.com/jrsphoto/RCBUS-MANTISSA/blob/main/docs/build-guide.md#switches-and-jumpers) moves the address if necessary.
 
 The FPU runs from its own 25 MHz oscillator and uses `/WAIT` to hold the Z180 until it's ready. You can leave the FPU socket empty and the machine will still boot.
 
