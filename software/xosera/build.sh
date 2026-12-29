@@ -6,6 +6,10 @@
 #   ./build.sh show       XOSHOW.COM, the bands and overlay on a real screen
 #   ./build.sh showcheck  the same program under the simulator, with its clock
 #                         checked against the simulator's own
+#   ./build.sh c          XCDEMO.COM, the C library's example
+#   ./build.sh bench      XCBENCH.COM, the C library against the assembly one
+#   ./build.sh csim       the C library's test under the simulator
+#   ./build.sh creal      the same test for the machine, XCTEST0 to 3.COM
 #
 # The simulator run uses simulator/z88dk-ticks if it is there, which is a
 # private copy of ticks carrying the Xosera model; build it with
@@ -110,6 +114,66 @@ if [ "$1" = "map" ]; then
                  -o="$out/VRAMAP.COM" test/vramap.z80
     echo "$out/VRAMAP.COM, $(wc -c < "$out/VRAMAP.COM") bytes"
     exit 0
+fi
+
+if [ "$1" = "c" ]; then
+    rm -f "$out/XCDEMO.COM"
+    zcc +cpm -create-app -I. -Ca-I. \
+        xcdemo.c xosera_c.asm -o "$out/XCDEMO"
+    echo "$out/XCDEMO.COM, $(wc -c < "$out/XCDEMO.COM") bytes"
+    exit 0
+fi
+
+if [ "$1" = "bench" ]; then
+    rm -f "$out/XCBENCH.COM"
+    zcc +cpm -create-app -I. -Ca-I. \
+        test/xcbench.c test/xcbench.asm -o "$out/XCBENCH"
+    echo "$out/XCBENCH.COM, $(wc -c < "$out/XCBENCH.COM") bytes"
+    exit 0
+fi
+
+if [ "$1" = "creal" ]; then
+    # The same test for the machine, XCTEST0.COM to XCTEST3.COM: both modes,
+    # then both again without the blitter. The simulator's sums are printed
+    # here; the machine must print the same ones.
+    n=0
+    for nb in "" -DNOBLIT; do for mode in 0 1; do
+        d="$out/creal$n"; mkdir -p "$d"
+        python3 -I test/check_c.py ops $mode > "$d/xctest_ops.h"
+        zcc +cpm -create-app -DREAL -DMODE=$mode $nb -I"$d" -I. \
+            -Ca-I. test/xctest.c xosera_c.asm -o "$out/XCTEST$n"
+        echo "XCTEST$n.COM: $("$simt" -mz180 -xosera A0 -l 256 \
+            -pc 100 -counter 900000000 "$out/XCTEST$n.COM" 2>/dev/null \
+            | grep -E 'FAIL|sum|checks' | tr '\n' ' ')"
+        n=$((n + 1))
+    done; done
+    exit 0
+fi
+
+if [ "$1" = "csim" ]; then
+    # The C library: both modes, and each with the card's fill switched off,
+    # so the slow way of filling has to draw the same picture. ticks loads
+    # the .COM itself and stands in for CP/M's printing.
+    ticks="$simt"
+    [ -x "$ticks" ] || { echo "no simulator: run simulator/build.sh"; exit 1; }
+    bad=0
+    for mode in 0 1; do for how in blit noblit; do
+        d="$out/c_$mode$how"; mkdir -p "$d"
+        rm -f "$d/XCTEST.COM" "$d/vram.bin"
+        python3 -I test/check_c.py ops $mode > "$d/xctest_ops.h"
+        [ $how = noblit ] && nb=-DNOBLIT || nb=
+        zcc +cpm -create-app -DMODE=$mode $nb -I"$d" -I. -Ca-I. \
+            test/xctest.c xosera_c.asm -o "$d/XCTEST"
+        echo "mode $mode, $how:"
+        XOSERA_DUMP="$d/vram.bin" "$ticks" -mz180 -xosera A0 -l 256 -pc 100 \
+            -counter 900000000 "$d/XCTEST.COM" > "$d/run.log" 2>&1 || true
+        grep -E 'FAIL|checks done|VIOLATION' "$d/run.log" | head -20 | sed 's/^/  /'
+        grep -q 'checks done, 0 failed' "$d/run.log" || { bad=1; echo "  FAIL: see $d/run.log"; }
+        grep -q ', 0 protocol violation' "$d/run.log" || { bad=1; echo "  FAIL: protocol violations"; }
+        python3 -I test/check_c.py check $mode "$d/vram.bin" || bad=1
+    done; done
+    [ $bad = 0 ] && echo "PASS" || echo "FAILED"
+    exit $bad
 fi
 
 if [ "$1" = "sim" ]; then

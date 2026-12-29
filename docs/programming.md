@@ -57,6 +57,56 @@ Doubles are stored in memory as normal little-endian IEEE values, and the driver
 
 For an example of a tight loop, look at `demos/mandelbrot/src/mandel_kernel.inc`.
 
+## Drawing on Xosera from C
+
+> The Xosera C library is new and not well tested. It passes its own tests and runs its example on my machine, but that's one machine, and no other programs have used it yet.
+
+It covers pixels, lines, filled boxes, whole rows, palettes, page flipping and a text layer. It doesn't need the FPU card. `software/xosera/xosera.h` lists every call.
+
+```c
+#include <stdio.h>
+#include "xosera.h"
+
+int main(void)
+{
+    if (xo_init()) {                    /* 0 means the card answered */
+        printf("No Xosera card\n");
+        return 1;
+    }
+    xo_mode(XO_MODE_4BPP2);             /* 320x240, 16 colors, two pages */
+    xo_rect(100, 80, 120, 60, 4);
+    xo_line(0, 0, 319, 239, 15);
+    xo_text_at(1, 2);
+    xo_text("Hello");
+    getchar();
+    xo_exit();                          /* puts the console back */
+    return 0;
+}
+```
+
+To build it, with `XO` set to the path of `software/xosera`:
+
+```
+zcc +cpm -create-app -I$XO -Ca-I$XO prog.c $XO/xosera_c.asm -o PROG
+```
+
+Always finish with `xo_exit()`, or the console stays hidden. Anything you draw off the edge of the screen is left out.
+
+`software/xosera/build.sh c` builds a longer example, `XCDEMO.COM`.
+
+These are times per call, measured on my 18.432 MHz Z180 in the 16-color mode:
+
+| | C | Assembly |
+|---|---:|---:|
+| one pixel | 51 us | 35 us |
+| horizontal run, 40 wide | 182 us | 60 us, or 27 us with `XO_SPAN_D` |
+| filled box, 40x40 | 180 us | 1,204 us, drawn as 40 runs |
+| whole row, 320 wide | 346 us | 333 us |
+| clear the screen | 1,145 us | 1,107 us |
+| 40 characters of text | 464 us | 516 us |
+
+C is fine for boxes, rows, clearing and text. For thousands of single pixels or short runs, write that loop in assembly. `software/xosera/build.sh bench` builds the program that measured these.
+
 ## Interrupts
 
 The driver uses a lock so that two pieces of code can't be partway through an operation at once. If an interrupt handler calls the driver while the main program has the lock, it gets `ERR_BUSY`. The handler has to give up at that point, because the main program can't release the lock until the handler returns.
