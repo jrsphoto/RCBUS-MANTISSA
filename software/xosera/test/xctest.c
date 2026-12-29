@@ -157,6 +157,27 @@ int main(void)
     xo_text_clear();
     want(37, xo_vram_read(60000 + 3 * 80 + 10), 0x0020);
 
+#ifndef REAL
+    /* an 8x8 font: 60 rows, all of them blank whatever was there before */
+    for (t = 50495; t <= 50496 + 4800; t++) xo_vram_write(t, 0x1234);
+    want(63, xo_text_setup(50496, 0x0c07), 0);
+    want(64, xo_xr_read(0x19), 0x0c07);
+    for (i = 0, t = 50496; t < 50496 + 4800; t++)
+        if (xo_vram_read(t) != 0x0020) i++;
+    want(65, i, 0);
+    want(66, xo_vram_read(50495), 0x1234);          /* and nothing outside */
+    want(67, xo_vram_read(50496 + 4800), 0x1234);
+    xo_text_at(59, 79);
+    xo_text("Z");
+    want(68, xo_vram_read(50496 + 4799), 0x2e5a);
+    xo_text_at(60, 0);
+    xo_text("no");
+    want(69, xo_vram_read(50496 + 4800), 0x1234);
+    for (t = 50495; t <= 50496 + 4800; t++) xo_vram_write(t, 0);
+    xo_text_on();                       /* back to the usual 30 rows */
+    want(70, xo_xr_read(0x19), 0x000f);
+#endif
+
     xo_pixel(1, 239, 1);                /* leaves the write mask narrow */
     xo_exit();
     want(39, inp(0xa1) & 15, 15);   /* and xo_exit must widen it */
