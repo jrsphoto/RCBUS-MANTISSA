@@ -86,6 +86,16 @@ extern void xo_text_clear(void);
 extern void xo_text_off(void);          /* hide the text layer */
 extern void xo_text_on(void);           /* show it again, empty */
 
+/* The same, but your choice of where the character map goes and which font
+   the card draws it with. addr is a VRAM word address, or 0 for the usual
+   one. ctrl is a PB_TILE_CTRL value, or 0 to keep the 8x16 font.
+   The card holds an 8x8 font too, which gives 60 rows instead of 30:
+       xo_text_setup(50496, 0x0C07);    ANSI PC 8x8, tile memory bank 3
+       xo_text_setup(50496, 0x0807);    Atari ST 8x8, bank 2
+   A 60 row map is 4800 words, so it has to go somewhere with that much
+   room below the fonts the card keeps from word 61440 up. Returns 0. */
+extern int  xo_text_setup(unsigned int addr, unsigned int ctrl) __smallc __z88dk_callee;
+
 /* --- the rest --- */
 extern unsigned int xo_timer(void);     /* counts 0.1 ms, wraps every 6.5 s */
 extern void xo_wait(void);              /* wait until drawing has finished */

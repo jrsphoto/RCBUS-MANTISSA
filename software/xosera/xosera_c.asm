@@ -41,6 +41,7 @@
         PUBLIC  _xo_text_clear
         PUBLIC  _xo_text_off
         PUBLIC  _xo_text_on
+        PUBLIC  _xo_text_setup
         PUBLIC  _xo_timer
         PUBLIC  _xo_wait
         PUBLIC  _xo_vram_write
@@ -913,6 +914,61 @@ _xo_text_on:
         CALL    XC_SYNC
         LD      HL, 0
         JP      XO_TEXT_ON
+
+; int xo_text_setup(unsigned int addr, unsigned int ctrl) __smallc __z88dk_callee
+;
+; The text overlay, but put where the caller wants it and in whichever font
+; the card holds. addr is the VRAM word address for the tilemap, or 0 for
+; the usual one. ctrl is a PB_TILE_CTRL value, or 0 to keep the 8x16 font
+; XO_TEXT_ON sets up. Returns 0.
+;
+; Why this exists: 80 by 30 of the 8x16 font is all xo_text_on can give,
+; because it fixes both the address and the font. An 8x8 font doubles the
+; rows, and a tilemap that big will not fit where the default one sits
+; without running over the fonts the card keeps at the top of its memory.
+; Without this a caller has to drive playfield B itself and give up
+; xo_text_at and xo_text, which is a lot of code to repeat.
+;
+; XO_TEXT_ON always records 30 rows, that being what an 8x16 font gives on
+; a 480 line screen. A shorter font gives more, so the count is worked out
+; again from the height in ctrl and xo_text_at will then reach them.
+_xo_text_setup:
+        POP     HL
+        POP     DE                      ; ctrl
+        EX      (SP), HL                ; addr
+        PUSH    DE
+        CALL    XC_SYNC
+        CALL    XO_TEXT_ON              ; HL = addr, 0 means the default
+        POP     DE
+        LD      A, D
+        OR      E
+        JR      Z, XTS_DONE             ; no font asked for: leave it 8x16
+        PUSH    DE
+        LD      HL, XR_PB_TILE_CTRL
+        CALL    XO_XR_WR
+        POP     DE
+        LD      A, E
+        AND     00Fh                    ; the font's height, less one
+        INC     A
+        LD      B, A
+        LD      HL, 0                   ; rows = 480 / height
+        LD      DE, 480
+XTS_DIV:
+        LD      A, E
+        SUB     B
+        LD      C, A
+        LD      A, D
+        SBC     A, 0
+        JR      C, XTS_SET              ; the next one would go below zero
+        LD      D, A
+        LD      E, C
+        INC     HL
+        JR      XTS_DIV
+XTS_SET:
+        LD      (XO_TEXT_ROWS), HL
+XTS_DONE:
+        LD      HL, 0
+        RET
 
         DEFC    _xo_text_off = XO_TEXT_OFF
 
