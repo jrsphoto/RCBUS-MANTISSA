@@ -966,6 +966,7 @@ XTS_DIV:
         JR      XTS_DIV
 XTS_SET:
         LD      (XO_TEXT_ROWS), HL
+        CALL    XO_TEXT_CLS             ; XO_TEXT_ON only blanked 30 rows
 XTS_DONE:
         LD      HL, 0
         RET
