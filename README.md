@@ -105,6 +105,14 @@ These were timed on the same board as the table above:
 | multiply | 55 us | 66 us | 1.2x slower |
 | add | 25 us | 66 us | 2.6x slower |
 
+I also tried it in a real program, a satellite tracker that draws its map on a Xosera card. These are from the same source on the same machine, with only the library changed:
+
+| Satellite tracker | `software/mathlib` | Newer library | |
+|---|---:|---:|---|
+| one orbit solution | 44.7 ms | 16.4 ms | 2.7x faster |
+| working out the 90-minute track | 2561 ms | 952 ms | 2.7x faster |
+| drawing a whole frame | 215 ms | 132 ms | 1.6x faster |
+
 Which one to use:
 
 | You want | Use |
