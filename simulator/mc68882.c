@@ -149,6 +149,7 @@ static int      oplen;              /* bytes the current primitive asked for */
 static int      opclass, fmt, dreg, opmode;
 
 static unsigned long viol_count, abort_count, odd_abort_count, bsun_count;
+static unsigned long unmodelled_count;  /* instructions this model cannot do */
 static unsigned long save_count, restore_count, notready_count;
 
 /* --- FSAVE and FRESTORE ------------------------------------------------
@@ -478,17 +479,38 @@ static double movecr(int off)
     }
 }
 
+static double fgetexp(double s)
+{
+    if (isinf(s)) return NAN;
+    return s == 0.0 || isnan(s) ? s : logb(s);
+}
+
+static double fgetman(double s)
+{
+    if (isinf(s)) return NAN;
+    return s == 0.0 || isnan(s) ? s : scalbn(s, -ilogb(s));
+}
+
+/* The scale is chopped to an integer first */
+static double fscale(double v, double s)
+{
+    if (isnan(v) || isnan(s) || isinf(s)) return NAN;
+    if (s > 65536.0) s = 65536.0;
+    if (s < -65536.0) s = -65536.0;
+    return scalbn(v, (int)s);
+}
+
 /* Apply opmode to destination register d with source value s. */
 static void arith(int d, double s)
 {
     switch (opmode) {
     case 0x00: fp[d] = s; break;                            /* FMOVE   */
-    case 0x01: fp[d] = (double)(int32_t)llrint(s); break;   /* FINT    */
-    case 0x02: fp[d] = sin(s) / cos(s); break;              /* FSINH placeholder */
+    case 0x01: fp[d] = rint(s); break;                      /* FINT    */
+    case 0x02: fp[d] = sinh(s); break;                      /* FSINH   */
     case 0x03: fp[d] = trunc(s); break;                     /* FINTRZ  */
     case 0x04: fp[d] = sqrt(s); break;                      /* FSQRT   */
     case 0x06: fp[d] = log1p(s); break;                     /* FLOGNP1 */
-    case 0x08: fp[d] = atan(s); break;                      /* FETOXM1 placeholder */
+    case 0x08: fp[d] = expm1(s); break;                     /* FETOXM1 */
     case 0x09: fp[d] = tanh(s); break;                      /* FTANH   */
     case 0x0A: fp[d] = atan(s); break;                      /* FATAN   */
     case 0x0C: fp[d] = asin(s); break;                      /* FASIN   */
@@ -506,11 +528,16 @@ static void arith(int d, double s)
     case 0x1A: fp[d] = -s; break;                           /* FNEG    */
     case 0x1C: fp[d] = acos(s); break;                      /* FACOS   */
     case 0x1D: fp[d] = cos(s); break;                       /* FCOS    */
-    case 0x1E: fp[d] = exp(s) - 1.0; break;                 /* FGETEXP placeholder */
+    case 0x1E: fp[d] = fgetexp(s); break;                   /* FGETEXP */
+    case 0x1F: fp[d] = fgetman(s); break;                   /* FGETMAN */
     case 0x20: fp[d] = fp[d] / s; break;                    /* FDIV    */
+    case 0x21: fp[d] = fmod(fp[d], s); break;               /* FMOD    */
     case 0x22: fp[d] = fp[d] + s; break;                    /* FADD    */
     case 0x23: fp[d] = fp[d] * s; break;                    /* FMUL    */
-    case 0x24: fp[d] = fmod(fp[d], s); break;               /* FSGLDIV approx */
+    case 0x24: fp[d] = (float)(fp[d] / s); break;           /* FSGLDIV */
+    case 0x25: fp[d] = remainder(fp[d], s); break;          /* FREM    */
+    case 0x26: fp[d] = fscale(fp[d], s); break;             /* FSCALE  */
+    case 0x27: fp[d] = (float)(fp[d] * s); break;           /* FSGLMUL */
     case 0x28: fp[d] = fp[d] - s; break;                    /* FSUB    */
     case 0x38:                                              /* FCMP: codes only */
         set_cc_compare(fp[d], s);
@@ -525,8 +552,9 @@ static void arith(int d, double s)
             fp[d] = sin(s);
         } else {
             fprintf(stderr, "[68882] opmode $%02X is not modelled; "
-                            "FP%d left unchanged\n", opmode, d);
-            return;
+                            "FP%d is a NaN\n", opmode, d);
+            unmodelled_count++;
+            fp[d] = NAN;
         }
         break;
     }
@@ -591,6 +619,7 @@ static void start_command(void)
     default:
         fprintf(stderr, "[68882] opclass %d (command $%04X) is not modelled\n",
                 opclass, command);
+        unmodelled_count++;
         response = PRIM_NULL_IDLE;
         set_state(ST_IDLE);
         break;
@@ -1037,6 +1066,7 @@ int mc68882_in(int port)
 
     case CIR_REGSELECT: case CIR_REGSELECT + 1:
         fprintf(stderr, "[68882] FMOVEM register select is not modelled\n");
+        unmodelled_count++;
         v = 0xff;
         break;
 
@@ -1061,6 +1091,9 @@ void mc68882_summary(void)
     if (c_fpu_base < 0) return;
     fprintf(stderr, "[68882] %lu protocol violation(s), %lu abort(s)",
             viol_count, abort_count);
+    if (unmodelled_count)
+        fprintf(stderr, ", %lu INSTRUCTION(S) NOT MODELLED, answers are wrong",
+                unmodelled_count);
     if (odd_abort_count)
         fprintf(stderr, ", %lu of them outside an abort window", odd_abort_count);
     if (save_count || restore_count)
