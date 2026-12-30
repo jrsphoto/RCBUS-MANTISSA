@@ -6,11 +6,13 @@ Unless noted, the times here were measured on the real board with an 18.432 MHz 
 
 | Operation from C | Software | Card | Use the card? |
 |---|---:|---:|---|
-| add | 30.7 us | 182.9 us | no, 6.0x slower |
-| multiply | 63.7 us | 183.0 us | no, 2.9x slower |
-| divide | 944.8 us | 182.4 us | yes, 5.2x faster |
-| sqrt | 1257.3 us | 137.4 us | yes, 9.2x faster |
-| cos | 1130.7 us | 143.8 us | yes, 7.9x faster |
+| add | 29.1 us | 182.9 us | no, 6.3x slower |
+| multiply | 58.5 us | 183.0 us | no, 3.1x slower |
+| divide | 242.4 us | 182.4 us | a small gain, 1.3x faster |
+| sqrt | 626.8 us | 137.4 us | yes, 4.6x faster |
+| cos | 747.8 us | 143.8 us | yes, 5.2x faster |
+
+The software times are for the 29 December 2026 build of z88dk with the Z180's hardware multiply turned on. With version 2.4, a divide takes 574.5 us and the card is 3.1 times faster. [performance.md](performance.md) has both.
 
 I'd expect the other trig, log and exponential functions to be similar to cosine, since each is a single command.
 
@@ -87,7 +89,7 @@ Storing a value as a `float` partway through rounds it, so keeping values in the
 
 ## Notes for C
 
-The compiler keeps `float` values in memory, so every operation pays for its transfers. Use `sqrt`, the trig and log functions, and division as much as you like. If the slow part of your program is a long run of adds and multiplies, write that part in assembly.
+The compiler keeps `float` values in memory, so every operation pays for its transfers. Use `sqrt` and the trig and log functions as much as you like. Division gains a little too. If the slow part of your program is a long run of adds and multiplies, write that part in assembly.
 
 Call `fpu_start()` before any floating point. The build options are in `software/examples/hello/build.sh`.
 

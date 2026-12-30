@@ -7,7 +7,7 @@ x' = sin(a*y) + c*cos(a*x)
 y' = sin(b*x) + d*cos(b*y)
 ```
 
-With four sines and cosines per point, it suits the FPU better than the other demos. The card calculates 2,061 points per second and software float manages 190, which makes the card 10.8 times faster. There's more in [results.md](results.md).
+With four sines and cosines per point, it suits the FPU better than the other demos. The card calculates 2,061 points per second and software float manages 282, which makes the card 7.3 times faster. There's more in [results.md](results.md).
 
 ## Programs
 

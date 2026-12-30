@@ -1,6 +1,6 @@
 # Mandelbrot
 
-This draws the Mandelbrot set at 320x240. The whole set at 60 iterations takes 300.5 seconds with the card and 682.3 seconds in software float. There's more in [results.md](results.md).
+This draws the Mandelbrot set at 320x240. The whole set at 60 iterations takes 300.5 seconds with the card and 553.9 seconds in software float. There's more in [results.md](results.md).
 
 ## Programs
 

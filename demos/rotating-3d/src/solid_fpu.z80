@@ -17,7 +17,7 @@
 ; The library is a drop-in replacement for z88dk's software float, so that
 ; would have been one line of build script. It would also have been SLOWER,
 ; and the measured per-operation costs say so plainly: through the library
-; this card's add is 6x slower than software and its multiply 2.9x slower.
+; this card's add is 6x slower than software and its multiply 3x slower.
 ; It only wins on divide, square root and the transcendentals. A rotation is
 ; mostly multiplies and adds, so a straight swap would have made the frame
 ; worse, not better.

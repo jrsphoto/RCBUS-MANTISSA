@@ -12,6 +12,9 @@
 # The simulator runs need the two-card z88dk-ticks from
 # simulator/build.sh. See demos/mandelbrot/build.sh for
 # why -l is decimal here and why -b z180 is left off.
+#
+# The software builds use -clib=z180, so math32 gets the Z180's hardware
+# multiply. Without it they run up to a third slower and flatter the card.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
@@ -102,7 +105,7 @@ sw)
     # way anyone would write it in C.
     cp src/clifford_sw.c "$out/clifsw.c"
     cp ../common/cpmhelp.asm "$out/"
-    ( cd "$out" && zcc +cpm --math32 -create-app -o CLIFSW clifsw.c cpmhelp.asm )
+    ( cd "$out" && zcc +cpm -clib=z180 --math32 -create-app -o CLIFSW clifsw.c cpmhelp.asm )
     echo "$out/CLIFSW.COM, $(wc -c < "$out/CLIFSW.COM") bytes"
     ;;
 *)

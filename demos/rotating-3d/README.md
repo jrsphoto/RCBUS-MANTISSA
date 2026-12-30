@@ -1,6 +1,6 @@
 # Rotating solid
 
-A shaded solid with 42 corners and 80 faces, rotating in real time. It runs at 5.38 frames per second with the card and 2.50 in software float. There's more in [results.md](results.md).
+A shaded solid with 42 corners and 80 faces, rotating in real time. It runs at 5.38 frames per second with the card and 3.7 in software float. There's more in [results.md](results.md).
 
 ## Programs
 

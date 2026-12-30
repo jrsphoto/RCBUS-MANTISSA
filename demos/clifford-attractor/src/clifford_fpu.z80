@@ -5,7 +5,7 @@
 ;   y' = sin(b*x) + d*cos(b*y)
 ;
 ; Four transcendentals a point, which is where this card earns its keep: the
-; chip measured 7.9x faster than software float on a cosine, against 6x slower
+; chip measured 5x faster than software float on a cosine, against 6x slower
 ; on an add. The Mandelbrot was this card's worst case; this is close to its
 ; best.
 ;

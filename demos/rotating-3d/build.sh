@@ -15,6 +15,9 @@
 # Two things about the simulator run, both from ../mandelbrot/build.sh:
 #   -l 256 is DECIMAL where -pc and -end are hex.
 #   -b z180 is left OFF; see F9 in docs/known-issues.md.
+#
+# The software builds use -clib=z180, so math32 gets the Z180's hardware
+# multiply. Without it they run up to a third slower and flatter the card.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
@@ -127,12 +130,12 @@ if [ "$1" = "solid" ]; then
     stage
     cp src/solid_sw.c "$out/solidsw.c"
     cp src/solid_data.h "$out/"
-    ( cd "$out" && zcc +cpm --math32 -create-app -o SOLIDSW solidsw.c cube3d_vid.asm )
+    ( cd "$out" && zcc +cpm -clib=z180 --math32 -create-app -o SOLIDSW solidsw.c cube3d_vid.asm )
     echo "$out/SOLIDSW.COM, $(wc -c < "$out/SOLIDSW.COM") bytes"
     exit 0
 fi
 
 stage
 cp src/cube_sw.c "$out/cubesw.c"
-( cd "$out" && zcc +cpm --math32 -create-app -o CUBESW cubesw.c cube3d_vid.asm )
+( cd "$out" && zcc +cpm -clib=z180 --math32 -create-app -o CUBESW cubesw.c cube3d_vid.asm )
 echo "$out/CUBESW.COM, $(wc -c < "$out/CUBESW.COM") bytes"

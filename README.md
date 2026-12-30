@@ -16,23 +16,25 @@ C programs built with z88dk can use the card for `float` or `double`. There's al
 
 ## Speed
 
-These were timed on the real board with an 18.432 MHz Z180. The software column is z88dk's `math32`.
+These were timed on the real board with an 18.432 MHz Z180. The software column is z88dk's `math32`, from the 29 December 2026 daily build, using the Z180's hardware multiply.
 
 | `float` operation, from C | Software | Card | |
 |---|---:|---:|---|
-| square root | 1257 us | 137 us | 9.2x faster |
-| cosine | 1131 us | 144 us | 7.9x faster |
-| divide | 945 us | 182 us | 5.2x faster |
-| multiply | 64 us | 183 us | 2.9x slower |
-| add | 31 us | 183 us | 6.0x slower |
+| cosine | 748 us | 144 us | 5.2x faster |
+| square root | 627 us | 137 us | 4.6x faster |
+| divide | 242 us | 182 us | 1.3x faster |
+| multiply | 59 us | 183 us | 3.1x slower |
+| add | 29 us | 183 us | 6.3x slower |
+
+The figures I first published here made the card look better than it should. I'd built the software side without the Z180's multiply, and z88dk's own divide has got a lot faster since version 2.4. The card's times haven't changed.
 
 Yes, adding and multiplying from C is slower with the card. It takes longer to push the numbers across an 8-bit bus than it does to add them in software. The way around it is to load the numbers once and leave them in the FPU's registers for the whole calculation, which is what the demos do:
 
 | Demo | Speedup over software |
 |---|---:|
-| Clifford attractor | 10.8x |
-| Mandelbrot, 320x240 | 2.27x |
-| Rotating solid, 80 faces | 2.2x |
+| Clifford attractor | 7.3x |
+| Mandelbrot, 320x240 | 1.84x |
+| Rotating solid, 80 faces | 1.5x |
 
 There are more measurements in [performance.md](docs/performance.md), and some advice in [writing-fast-code.md](docs/writing-fast-code.md).
 

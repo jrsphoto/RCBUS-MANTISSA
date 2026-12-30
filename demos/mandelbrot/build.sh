@@ -32,6 +32,9 @@
 #   correct. See F9 in docs/known-issues.md. The real machine's
 #   RomWBW sets its own mapping up so CP/M sees a flat 64 KB, which is what
 #   plain -mz180 gives.
+#
+# The software builds use -clib=z180, so math32 gets the Z180's hardware
+# multiply. Without it they run up to a third slower and flatter the card.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
@@ -76,7 +79,7 @@ PY
 elif [ "$1" = "sw" ]; then
     cp src/mandel_sw.c "$out/mandswc.c"
     cp ../common/cpmhelp.asm "$out/"
-    ( cd "$out" && zcc +cpm --math32 -create-app -o MANDSWC mandswc.c cpmhelp.asm )
+    ( cd "$out" && zcc +cpm -clib=z180 --math32 -create-app -o MANDSWC mandswc.c cpmhelp.asm )
     echo "$out/MANDSWC.COM, $(wc -c < "$out/MANDSWC.COM") bytes"
 elif [ "$1" = "swgfx" ]; then
     # The video wrappers include xosera.z80 and the shared palette, so the
@@ -86,7 +89,7 @@ elif [ "$1" = "swgfx" ]; then
     cp src/mandsw_vid.asm src/mandel_gfx_pal.inc "$out/"
     cp ../../software/xosera/xosera.z80 "$out/"
     cp ../../software/xosera/xopal_default.inc "$out/"
-    ( cd "$out" && zcc +cpm --math32 -create-app -o MANDSW mandsw.c mandsw_vid.asm )
+    ( cd "$out" && zcc +cpm -clib=z180 --math32 -create-app -o MANDSW mandsw.c mandsw_vid.asm )
     echo "$out/MANDSW.COM, $(wc -c < "$out/MANDSW.COM") bytes"
 elif [ "$1" = "deep" ]; then
     # The deep zoom: the same kernel with its operand loads widened to
