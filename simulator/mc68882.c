@@ -632,12 +632,16 @@ static void response_was_read(void)
     }
     if (state != ST_CMD) return;
 
+    /* Measured on a real chip: once the request has been read it answers come
+     * again until the last byte of an operand has gone in, but it answers
+     * idle straight away when it has an operand to give. */
     if (opclass == 2) {
         set_state(ST_XFER_IN);
+        response = PRIM_NULL_BUSY;
     } else if (opclass == 3) {
         set_state(ST_XFER_OUT);
+        response = PRIM_NULL_IDLE;
     }
-    response = PRIM_NULL_RUNNING;
     opn = 0;
 }
 
