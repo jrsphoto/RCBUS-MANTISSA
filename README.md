@@ -44,7 +44,7 @@ The first board works and passes all 28 tests in `fpu_diag`. The driver and all 
 
 The files here are for a second, simpler layout that I haven't built yet. It uses the same circuit with one resistor pack instead of two, a smaller clock jumper and no spare header. It passes KiCad's checks. The [hardware page](hardware/README.md) lists the changes.
 
-The C library still needs `pow`, `floor` and `ceil`. `printf` with `%f` doesn't link yet either, so for now you have to print scaled integers. The starter program shows how.
+The C library in this repository still needs `pow`, `floor` and `ceil`. `printf` with `%f` doesn't link yet either, so you have to print scaled integers. The starter program shows how. The [newer library](#the-newer-c-library) has all of these.
 
 ## Building a program
 
@@ -56,6 +56,65 @@ cd software/examples/hello
 ```
 
 Copy `build/HELLO.COM` to the CP/M machine and run it. If you don't have a card, the [simulator](simulator/README.md) will run it on a PC.
+
+This uses the C library in [`software/mathlib`](software/mathlib/README.md). It works with an ordinary z88dk install.
+
+### The newer C library
+
+I'm also adding the card to z88dk itself. That version is quicker, has all of `math.h`, and can print and read floats with `printf` and `scanf`. It isn't part of the official z88dk, so for now you have to build my copy of the compiler:
+
+```
+git clone --recursive -b mc68882 https://github.com/jrsphoto/z88dk.git
+cd z88dk
+./build.sh -s -f -z -p cpm
+export PATH=$PWD/bin:$PATH ZCCCFG=$PWD/lib/config/
+```
+
+Then a program is just normal C:
+
+```c
+#include <stdio.h>
+#include <math.h>
+
+float x = 2.0;
+
+int main(void)
+{
+    printf("%f %f\n", sqrt(x), sin(x));
+    return 0;
+}
+```
+
+```
+zcc +cpm -clib=z180 --math-mc68882 prog.c -o PROG -create-app
+```
+
+It expects the card at port `$40`. For another address, add `-pragma-define:IO_MC68882_BASE_PORT=0x60` with your own number. If the card isn't answering, results come back as NaN.
+
+These were timed on the same board as the table above:
+
+| `float`, from C | Software | Newer library | |
+|---|---:|---:|---|
+| tangent | 1749 us | 57 us | 31x faster |
+| power | 3081 us | 130 us | 24x faster |
+| exponential | 1261 us | 57 us | 22x faster |
+| logarithm | 1351 us | 61 us | 22x faster |
+| cosine | 808 us | 53 us | 15x faster |
+| square root | 624 us | 45 us | 14x faster |
+| divide | 238 us | 71 us | 3.4x faster |
+| multiply | 55 us | 66 us | 1.2x slower |
+| add | 25 us | 66 us | 2.6x slower |
+
+Which one to use:
+
+| You want | Use |
+|---|---|
+| ordinary C with `float`, as fast as it will go | the newer library |
+| to stay with the z88dk you already have | `software/mathlib` |
+| `double` with more digits than `float` | `software/mathlib` |
+| the fastest possible inner loop | the [assembly driver](software/README.md) |
+
+It only works with z88dk's `sccz80` compiler, which is the default for CP/M. The [library's own notes](https://github.com/jrsphoto/z88dk/blob/mc68882/libsrc/math/float/mc68882/readme.md) have the full list of timings.
 
 ## What's in the repository
 

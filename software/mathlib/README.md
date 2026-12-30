@@ -2,6 +2,8 @@
 
 These let C programs do their math on the MC68882 card. The code is assembly, but you use it from C. It plugs in underneath the z88dk compiler, so ordinary `+ - * /` and `math.h` functions like `sqrt` and `cos` run on the card.
 
+There's a [newer library](../../README.md#the-newer-c-library) for `float` that is quicker and has all of `math.h`, but you have to build the compiler to use it. This one works with an ordinary z88dk install.
+
 | File | Contents |
 |---|---|
 | `mc68882_f32.asm` | the library for `float` |
