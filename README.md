@@ -61,10 +61,10 @@ This uses the C library in [`software/mathlib`](software/mathlib/README.md). It 
 
 ### The newer C library
 
-I'm also adding the card to z88dk itself. That version is quicker, has all of `math.h`, and can print and read floats with `printf` and `scanf`. It isn't part of the official z88dk, so for now you have to build my copy of the compiler:
+I'm also adding the card to z88dk itself. That version is quicker, has all of `math.h`, and can print and read floats with `printf` and `scanf`. I've [offered it to the z88dk project](https://github.com/z88dk/z88dk/pull/3488), and until they take it you have to build my copy of the compiler:
 
 ```
-git clone --recursive -b mc68882 https://github.com/jrsphoto/z88dk.git
+git clone --recursive -b mc68882-pr https://github.com/jrsphoto/z88dk.git
 cd z88dk
 ./build.sh -s -f -z -p cpm
 export PATH=$PWD/bin:$PATH ZCCCFG=$PWD/lib/config/
@@ -89,7 +89,7 @@ int main(void)
 zcc +cpm -clib=z180 --math-mc68882 prog.c -o PROG -create-app
 ```
 
-It expects the card at port `$40`. For another address, add `-pragma-define:IO_MC68882_BASE_PORT=0x60` with your own number. If the card isn't answering, results come back as NaN.
+It expects the card at port `$40`. For another address, add `-pragma-define:IO_MC68882_BASE_PORT=0x60` with your own number. If the card doesn't answer, that one result comes back as NaN and the library resets the FPU. `mc68882_timeouts()` tells you how many times that has happened.
 
 These were timed on the same board as the table above:
 
@@ -122,7 +122,7 @@ Which one to use:
 | `double` with more digits than `float` | `software/mathlib` |
 | the fastest possible inner loop | the [assembly driver](software/README.md) |
 
-It only works with z88dk's `sccz80` compiler, which is the default for CP/M. The [library's own notes](https://github.com/jrsphoto/z88dk/blob/mc68882/libsrc/math/float/mc68882/readme.md) have the full list of timings.
+It only works with z88dk's `sccz80` compiler, which is the default for CP/M. The [library's own notes](https://github.com/jrsphoto/z88dk/blob/mc68882-pr/libsrc/math/float/mc68882/readme.md) have the full list of timings.
 
 ## What's in the repository
 

@@ -11,6 +11,7 @@ The labels match the ones in the code comments.
 | Xosera C library | It's new and not well tested. So far it has only run its own test, example and speed programs, on one machine |
 | X3 | A lookup table used by `XO_SPAN` and `XO_SPAN_D` can land at an address where it's read wrongly, and runs would then have wrong ends. The demo builds I checked aren't affected, and the C library doesn't use it. Look up `XO_SP_MTAB` in the map file: the last two digits of its address must be `F0` or lower |
 | H5, H10 | Two timing margins still need checking with a scope: how early `/WAIT` arrives, and how long the address holds after the strobe. The simulated address hold is 7 to 10 ns and the FPU needs 5 |
+| F17 | Now and then the FPU reports a protocol violation and one operation gets no answer. It happened twice in a 21 hour run on my board. The software resets the FPU and carries on, so you lose that one result. I don't know the cause yet. Bus timing is the main suspect, together with H10 |
 | H12 | Each data line drives four FPU pins, which could be up to 80 pF. It hasn't caused trouble, but I haven't looked at the edges |
 | Write cycles | One write measured 490 ns because `/WAIT` was released late. Another card on the bus may be holding it. Writes still work |
 | F10 | The simulator truncates when it stores a float as an integer, and the real chip rounds to nearest. Results can differ by one |

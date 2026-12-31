@@ -714,6 +714,33 @@ IOP_CTRL_L:
         JP      FPU_WAIT_IDLE
 
 ; ============================================================================
+; FPU_RESET: stop whatever the FPU is doing and put it back as a hardware
+;            reset leaves it, by restoring a null state frame (User's Manual
+;            10.2). Unlike an abort this is defined at any time (7.2.4).
+;
+; Every error that can leave a dialog open ends here. Without it the FPU
+; stays in the middle of the instruction that failed, and every operation
+; after that fails too.
+;
+; The FPU's registers are lost: they hold NaNs afterwards.
+; Exit:  all Z180 registers and flags as they were, so an error path can end
+;        with JP FPU_RESET and still return its code.
+; ============================================================================
+FPU_RESET:
+        PUSH    AF
+        XOR     A
+IOP_RST_WH:
+        OUT     (FPU_REST_H), A
+IOP_RST_WL:
+        OUT     (FPU_REST_L), A
+IOP_RST_RH:
+        IN      A, (FPU_REST_H)         ; the FPU expects its verdict to be
+IOP_RST_RL:
+        IN      A, (FPU_REST_L)         ; read
+        POP     AF
+        RET
+
+; ============================================================================
 ; FPU_WAIT_IDLE: Poll the Response CIR, bounded, until the FPU says it is
 ;                idle: a null primitive with come-again clear and PF set.
 ;
@@ -762,7 +789,7 @@ FPU_WI_NEXT:
         JR      Z, FPU_WI_NODEV
         LD      A, ERR_TIMEOUT
         SCF
-        RET
+        JP      FPU_RESET
 FPU_WI_NODEV:
         LD      A, ERR_NO_DEVICE
         SCF
@@ -770,7 +797,7 @@ FPU_WI_NODEV:
 FPU_WI_OPEN:
         LD      A, ERR_UNEXP_RESP
         SCF
-        RET
+        JP      FPU_RESET
 FPU_WI_READY:
         OR      A                       ; Clear Carry
         RET
@@ -778,24 +805,14 @@ FPU_WI_READY:
 ; ============================================================================
 ; FPU_INIT: Verify the FPU is present and leave it ready to take a command.
 ;
-; Reads the Response CIR before writing anything. A read of the Response CIR
-; is legal whatever state the FPU is in (7.2.1), while a write to the Control
-; CIR is only honoured inside an abort window (7.2.2), so reading first is
-; the only order that is correct on an MC68882. On a healthy power-up this
-; routine never writes the Control CIR at all.
+; Reads the Response CIR first. Both bytes $FF means nothing is driving the
+; bus: no FPU fitted, or the card is not selected. That is reported without
+; touching the FPU.
 ;
-; The response decides what to do:
-;   both bytes $FF    nothing is driving the bus: no FPU fitted, or the card
-;                     is not selected. Reported without touching the FPU.
-;   CA set            an instruction is in flight, or a command was written
-;                     while the FPU was busy and is being held. A command CIR
-;                     write has happened and has not finished, so the abort
-;                     window is open.
-;   null, CA clear    $08xx or $09xx: the FPU wants nothing and will take a
-;                     command. Nothing to abort.
-;   anything else     an open dialog waiting on us: a transfer request, an
-;                     exception, or a protocol violation. Same as CA set, the
-;                     window is open.
+; Anything else and the FPU is reset, whatever it answered. The program before
+; this one may have been stopped in the middle of an instruction, and the
+; answer does not always show it: an FPU waiting for its result to be fetched
+; reads as idle.
 ;
 ; (Extend FPCR setup here once the FPCR load dialog is verified. Leaving the
 ; FPCR exception enables clear is what keeps the PC bit out of the primitives
@@ -822,19 +839,9 @@ FPU_INIT_I:
         RET
 
 FPU_INIT_CHK:
-        BIT     RESP_CA_BIT, D          ; in flight, or a command held?
-        JR      NZ, FPU_INIT_ABORT
-        CALL    FPU_IS_NULL
-        JR      Z, FPU_INIT_OK          ; idle or running, nothing wanted
-
-FPU_INIT_ABORT:
-        CALL    FPU_ABORT               ; window is open, so this is honoured
+        CALL    FPU_RESET               ; something answers: start from reset
+        CALL    FPU_WAIT_IDLE
         RET     C
-        CALL    FPU_IS_NULL             ; did the abort leave a clean slate?
-        JR      Z, FPU_INIT_OK
-        LD      A, ERR_UNEXP_RESP
-        SCF
-        RET
 
 FPU_INIT_OK:
         OR      A                       ; Clear Carry
@@ -880,6 +887,11 @@ IOP_CMD_L_A:
 ;                the expected transfer primitive and the length matches what
 ;                the driver is about to stream.
 ;
+; The FPU makes a request once, and takes it as accepted when it is read, so
+; one that is missed is lost. A lower byte that holds the length is therefore
+; enough on its own. This is only a precaution: over 100,000 requests on the
+; board, the two bytes always belonged together.
+;
 ; Entry: A = expected Response MSB, come-again masked off
 ;        C = expected length in bytes
 ; Exit:  CY=0, DE = 16-bit response word (D = MSB, E = LSB)
@@ -896,12 +908,22 @@ FPU_WX_LOOP:
         AND     07Fh                    ; mask CA: accept the MC68881 form too
         CP      H
         JR      Z, FPU_WX_MATCH_MSB
+        LD      A, L                    ; a split request, see above. Below 4
+        CP      004h                    ; the length could be PF or TF
+        JR      C, FPU_WX_NOTYET
+        CP      E
+        RET     Z                       ; carry is clear
+FPU_WX_NOTYET:
         BIT     RESP_CA_BIT, D          ; Still busy/come-again?
         JR      NZ, FPU_WX_NEXT
+        LD      A, D
+        AND     0FEh
+        CP      008h                    ; null: it has nothing to say yet
+        JR      Z, FPU_WX_NEXT
         ; Non-busy, non-matching primitive: could be an exception or status
         LD      A, ERR_UNEXP_RESP
         SCF
-        RET
+        JP      FPU_RESET
 FPU_WX_NEXT:
         DEC     BC
         LD      A, B
@@ -909,7 +931,7 @@ FPU_WX_NEXT:
         JR      NZ, FPU_WX_LOOP
         LD      A, ERR_TIMEOUT
         SCF
-        RET
+        JP      FPU_RESET
 FPU_WX_MATCH_MSB:
         LD      A, E
         CP      L
@@ -919,7 +941,7 @@ FPU_WX_MATCH_MSB:
 FPU_WX_BADLEN:
         LD      A, ERR_BAD_SIZE
         SCF
-        RET
+        JP      FPU_RESET
 
 ; ============================================================================
 ; FPU_XFER_MSB_IN / FPU_XFER_MSB_OUT: the Response CIR upper byte, with
@@ -1549,10 +1571,11 @@ IOP_FL_RL1:
         LD      A, D
         AND     07Fh                    ; mask come-again, as the general path does
         CP      B
-        JR      NZ, FPU_FL_AFTER
+        JR      NZ, FPU_FL_SPLIT
         LD      A, E
         CP      C
         JR      NZ, FPU_FL_BADLEN
+FPU_FL_GO:
         CALL    FPU_WRITE_OPERAND
 IOP_FL_RH2:
         IN      A, (FPU_RESP_H)         ; and idle again?
@@ -1571,7 +1594,15 @@ IOP_FL_RL2:
 FPU_FL_BADLEN:
         LD      A, ERR_BAD_SIZE
         SCF
-        RET
+        JP      FPU_RESET
+
+FPU_FL_SPLIT:                           ; a split request, see FPU_WAIT_XFER
+        LD      A, E
+        CP      004h
+        JR      C, FPU_FL_AFTER
+        CP      C
+        JR      Z, FPU_FL_GO
+        JR      FPU_FL_AFTER
 
 FPU_FL_SLOW:                            ; not idle on arrival: send it properly
         PUSH    HL                      ; FPU_SEND_CMD polls for idle and that
@@ -1629,10 +1660,11 @@ IOP_FS_RL1:
         LD      A, D
         AND     07Fh                    ; mask come-again, as the general path does
         CP      B
-        JR      NZ, FPU_FS_AFTER
+        JR      NZ, FPU_FS_SPLIT
         LD      A, E
         CP      C
         JR      NZ, FPU_FL_BADLEN
+FPU_FS_GO:
         CALL    FPU_READ_OPERAND
 IOP_FS_RH2:
         IN      A, (FPU_RESP_H)         ; and idle again?
@@ -1647,6 +1679,14 @@ IOP_FS_RL2:
         JP      NZ, FPU_WAIT_IDLE       ; no: decode it properly
         XOR     A
         RET
+
+FPU_FS_SPLIT:                           ; a split request, see FPU_WAIT_XFER
+        LD      A, E
+        CP      004h
+        JR      C, FPU_FS_AFTER
+        CP      C
+        JR      Z, FPU_FS_GO
+        JR      FPU_FS_AFTER
 
 FPU_FS_SLOW:
         PUSH    HL                      ; FPU_SEND_CMD polls for idle and that
@@ -1985,6 +2025,14 @@ FPU_IO_TAB:
         DEFW    IOP_REST_RH + 1
         DEFB    006h    ; Restore CIR MSB, read back
         DEFW    IOP_REST_RL + 1
+        DEFB    007h    ; Restore CIR LSB, read back
+        DEFW    IOP_RST_WH + 1
+        DEFB    006h    ; Restore CIR MSB, written
+        DEFW    IOP_RST_WL + 1
+        DEFB    007h    ; Restore CIR LSB, written
+        DEFW    IOP_RST_RH + 1
+        DEFB    006h    ; Restore CIR MSB, read back
+        DEFW    IOP_RST_RL + 1
         DEFB    007h    ; Restore CIR LSB, read back
         DEFW    IOP_FRM_R0 + 1
         DEFB    010h    ; state frame in
