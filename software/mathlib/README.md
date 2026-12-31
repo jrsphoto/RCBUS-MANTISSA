@@ -53,4 +53,6 @@ zcc +cpm -create-app -Cc-fp-mode=mbf64 -pragma-define:CLIB_64BIT_FLOATS=1 \
 
 `fpu_start()` looks for the card at port 40h, its default address.
 
+`fpu_errno()` is 0 if every operation since you last called it worked. If one didn't, its result is zero but the ones after it are fine, so check at the end of a calculation and do it again if you get anything else.
+
 `pow`, `floor`, `ceil` and `printf("%f")` aren't written yet. The [programming guide](../../docs/programming.md) has workarounds for them and the full list of functions that work. [`examples/hello`](../examples/hello) is a ready-made program to copy.

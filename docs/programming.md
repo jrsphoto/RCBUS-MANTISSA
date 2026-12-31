@@ -53,6 +53,8 @@ Include `software/driver/mc68882.z80` and call `FPU_INIT` once. Each entry point
 
 Errors come back with carry set and a code in A. Code 2, `ERR_NO_DEVICE`, means nothing answered. IX and IY are preserved, and you should assume the other registers aren't.
 
+If an operation gets no answer, or an unexpected one, the driver calls `FPU_RESET` before it returns the error. The next operation works again, but FP0 to FP7 hold NaN after a reset, so start the calculation over.
+
 Doubles are stored in memory as normal little-endian IEEE values, and the driver reverses the bytes for the chip.
 
 For an example of a tight loop, look at `demos/mandelbrot/src/mandel_kernel.inc`.
