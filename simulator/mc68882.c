@@ -985,8 +985,12 @@ int mc68882_in(int port)
                 set_state(ST_VIOLATION);    /* awaiting an abort, 7.2.4 */
             } else if (rest_fmt == FMT_NULL) {
                 int i;
-                for (i = 0; i < 8; i++) fp[i] = 0.0;
+                /* The same as a hardware reset, 10.2 */
+                for (i = 0; i < 8; i++) fp[i] = NAN;
                 fpcr = fpsr = 0;
+                response = PRIM_NULL_IDLE;
+                cond_answer_pending = 0;
+                in_abort_window = 0;
                 state_touched = 0;
                 restore_count++;
                 set_state(ST_RESET);
