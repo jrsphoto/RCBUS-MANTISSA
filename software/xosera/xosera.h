@@ -20,6 +20,8 @@
  * xo_init keeps the console's display settings and xo_exit puts them back,
  * so ALWAYS leave through xo_exit. Use printf before xo_init or after
  * xo_exit: while a picture is up, the console's screen is hidden.
+ * Read xo_width and xo_height before xo_exit. After it no mode is set, and
+ * both return 0.
  *
  * Drawing is clipped to the screen: anything outside is left out.
  * Keep coordinates between -16000 and 16000.
@@ -50,8 +52,8 @@ extern void xo_exit(void);
 
 /* Switch to a mode, clear it to color 0 and give it an empty text layer. */
 extern int  xo_mode(int mode) __z88dk_fastcall;
-extern int  xo_width(void);             /* pixels across: 320 or 424 */
-extern int  xo_height(void);            /* pixels down: 240 */
+extern int  xo_width(void);             /* pixels across: 320 or 424, 0 with no mode set */
+extern int  xo_height(void);            /* pixels down: 240, 0 with no mode set */
 
 /* --- drawing --- */
 extern void xo_clear(int color) __z88dk_fastcall;

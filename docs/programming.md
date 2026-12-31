@@ -92,7 +92,7 @@ To build it, with `XO` set to the path of `software/xosera`:
 zcc +cpm -create-app -I$XO -Ca-I$XO prog.c $XO/xosera_c.asm -o PROG
 ```
 
-Always finish with `xo_exit()`, or the console stays hidden. Anything you draw off the edge of the screen is left out.
+Always finish with `xo_exit()`, or the console stays hidden. If you need the picture size, call `xo_width()` and `xo_height()` before that, because both return 0 afterwards. Anything you draw off the edge of the screen is left out.
 
 `software/xosera/build.sh c` builds a longer example, `XCDEMO.COM`.
 
