@@ -48,6 +48,7 @@
         PUBLIC  _xo_vram_read
         PUBLIC  _xo_xr_write
         PUBLIC  _xo_xr_read
+        PUBLIC  _xo_reg_read
         PUBLIC  _xo_blitter
 
 ; --- starting and stopping --------------------------------------------------
@@ -1016,6 +1017,22 @@ _xo_xr_read:
         CALL    XO_REG_WR
         CALL    XC_MEMWAIT
         LD      A, XM_XDATA
+        CALL    XO_REG_RD
+        EX      DE, HL
+        RET
+
+; unsigned int xo_reg_read(int reg)
+;
+; One of the card's sixteen main registers, 0 to 15. XO_REG_RD reads the
+; two bytes with interrupts held off, because the pair must not be split.
+;
+; XO_MODE_SET reads XM_FEATURE (15) itself and caches the width it derives
+; in XO_MODE_W, which is what xo_width returns. That is a snapshot taken at
+; mode set. Switch bitstream afterwards and the cached width is stale. This
+; is how a caller reads XM_FEATURE live and notices.
+_xo_reg_read:
+        LD      A, L
+        AND     00Fh                    ; sixteen of them; ignore the rest
         CALL    XO_REG_RD
         EX      DE, HL
         RET

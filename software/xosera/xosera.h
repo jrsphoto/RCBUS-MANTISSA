@@ -108,6 +108,20 @@ extern unsigned int xo_vram_read(unsigned int addr) __z88dk_fastcall;
 extern void xo_xr_write(unsigned int addr, unsigned int value) __smallc __z88dk_callee;
 extern unsigned int xo_xr_read(unsigned int addr) __z88dk_fastcall;
 
+/* One of the sixteen main registers, 0 to 15, read live. The two bytes are
+   read with interrupts held off, since the pair must not be split.
+
+   The one worth having is XM_FEATURE, register 15. Bits 0 to 3 are MONRES:
+   0 for the 640x480 bitstream, 1 for the 848x480 one. Bits 12 to 15 are
+   the FPGA configuration number.
+
+   xo_mode() reads MONRES itself and caches the width it derives, which is
+   what xo_width() returns. That is a SNAPSHOT taken at mode set. A program
+   can switch bitstream afterwards, through XM_INT_CTRL bit 15 with the
+   configuration number in bits 9 and 8, and the cached width is then stale
+   with nothing to show it. A live read of XM_FEATURE is how to notice. */
+extern unsigned int xo_reg_read(int reg) __z88dk_fastcall;
+
 /* 1 if the card can fill areas by itself; xo_init sets it. Setting it to 0
  * makes the library fill them a pixel at a time, which only testing needs. */
 extern unsigned char xo_blitter;
